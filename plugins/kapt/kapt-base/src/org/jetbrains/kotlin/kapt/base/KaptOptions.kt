@@ -50,6 +50,10 @@ class KaptOptions(
 ) : KaptFlags {
     override fun get(flag: KaptFlag) = flags[flag]
 
+    // The size of the processor class loader cache of annotation processing over classfiles (`kapt.classloaders.cache.size`).
+    // Not a constructor parameter: the kapt task's worker calls the only constructor reflectively.
+    var classfileAptCacheSize: Int = 0
+
     class Builder {
         var projectBaseDir: File? = null
         val compileClasspath: MutableList<File> = mutableListOf()
@@ -81,6 +85,7 @@ class KaptOptions(
         var stubWriterThreads: Int = 1
         var processorsStatsReportFile: File? = null
         var fileReadHistoryReportFile: File? = null
+        var classfileAptCacheSize: Int = 0
 
         fun build(): KaptOptions {
             val sourcesOutputDir = this.sourcesOutputDir ?: error("'sourcesOutputDir' must be set")
@@ -97,7 +102,7 @@ class KaptOptions(
                 separateClassloaderForProcessors = emptySet(),
                 processorsStatsReportFile = processorsStatsReportFile,
                 fileReadHistoryReportFile = fileReadHistoryReportFile
-            )
+            ).also { it.classfileAptCacheSize = classfileAptCacheSize }
         }
     }
 
@@ -130,6 +135,7 @@ enum class KaptFlag(val description: String, val defaultValue: Boolean = false) 
     STRIP_METADATA("Strip @Metadata annotations from stubs"),
     ISOLATE_PROCESSORS_FROM_BUILD_CLASSPATH("Hide the build process classpath from annotation processors, exposing only JDK classes"),
     HEADER_MODE("Skip function body resolution during stub generation"),
+    CLASSFILE_APT("Run annotation processors over a model built from the stub task's classfiles, without stubs and javac"),
     ;
 }
 

@@ -16,10 +16,14 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinJvmCompilerOptions
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmCompilerOptionsHelper
 import org.jetbrains.kotlin.gradle.internal.*
 import org.jetbrains.kotlin.gradle.internal.Kapt3GradleSubplugin.Companion.KAPT_SUBPLUGIN_ID
+import org.jetbrains.kotlin.gradle.internal.Kapt3GradleSubplugin.Companion.getKaptGeneratedClassesDirectory
+import org.jetbrains.kotlin.gradle.internal.Kapt3GradleSubplugin.Companion.getKaptGeneratedKotlinSourcesDirectory
+import org.jetbrains.kotlin.gradle.internal.Kapt3GradleSubplugin.Companion.getKaptGeneratedSourcesDirectory
 import org.jetbrains.kotlin.gradle.internal.kapt.KaptProperties
 import org.jetbrains.kotlin.gradle.plugin.KaptExtension
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilationInfo
+import org.jetbrains.kotlin.gradle.plugin.SubpluginOption
 import org.jetbrains.kotlin.gradle.tasks.BaseKapt
 import org.jetbrains.kotlin.gradle.tasks.CompilerPluginOptions
 import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
@@ -28,10 +32,25 @@ import org.jetbrains.kotlin.gradle.utils.whenKaptEnabled
 
 internal class KaptGenerateStubsConfig : BaseKotlinCompileConfig<KaptGenerateStubsTask> {
 
+    /** The source set whose KAPT output directories annotation processing over classfiles (`kapt.classfile.apt`) writes to. */
+    private var classfileAptSourceSetName: String? = null
+
     constructor(
         compilation: KotlinCompilation<*>
     ) : super(KotlinCompilationInfo(compilation)) {
+        classfileAptSourceSetName = compilation.compilationName
         configureFromExtension(project.extensions.getByType(KaptExtension::class.java))
+
+        if (KaptProperties.isClassfileApt(project).get()) {
+            configureTask { task ->
+                val sourceSetName = compilation.compilationName
+                task.classfileAptOutputDirectories.from(
+                    project.getKaptGeneratedSourcesDirectory(sourceSetName),
+                    project.getKaptGeneratedClassesDirectory(sourceSetName),
+                    project.getKaptGeneratedKotlinSourcesDirectory(sourceSetName),
+                )
+            }
+        }
 
         configureTask { kaptGenerateStubsTask ->
             // Syncing compiler options from related KotlinJvmCompile task
@@ -70,18 +89,34 @@ internal class KaptGenerateStubsConfig : BaseKotlinCompileConfig<KaptGenerateStu
         val javacOptions = project.provider { kaptExtension.getJavacOptions() }
         return project.provider {
             val compilerPluginOptions = CompilerPluginOptions()
+            // With kapt.classfile.apt, the stub task also runs the processors, over a model of its classfiles, and writes the generated
+            // files where the kapt task would; the kapt task is skipped.
+            val classfileAptSourceSet = classfileAptSourceSetName?.takeIf { KaptProperties.isClassfileApt(project).get() }
             buildKaptSubpluginOptions(
                 kaptExtension,
                 project,
                 javacOptions.get(),
-                aptMode = "stubs",
-                generatedSourcesDir = objectFactory.fileCollection().from(task.destinationDirectory.asFile),
-                generatedClassesDir = objectFactory.fileCollection().from(task.destinationDirectory.asFile),
+                aptMode = if (classfileAptSourceSet != null) "stubsAndApt" else "stubs",
+                generatedSourcesDir = objectFactory.fileCollection().from(
+                    classfileAptSourceSet?.let { project.getKaptGeneratedSourcesDirectory(it) } ?: task.destinationDirectory.asFile
+                ),
+                generatedClassesDir = objectFactory.fileCollection().from(
+                    classfileAptSourceSet?.let { project.getKaptGeneratedClassesDirectory(it) } ?: task.destinationDirectory.asFile
+                ),
                 incrementalDataDir = objectFactory.fileCollection().from(task.destinationDirectory.asFile),
                 includeCompileClasspath = isIncludeCompileClasspath(kaptExtension),
                 kaptStubsDir = objectFactory.fileCollection().from(task.stubsDir.asFile)
             ).forEach {
                 compilerPluginOptions.addPluginArgument(KAPT_SUBPLUGIN_ID, it)
+            }
+            if (classfileAptSourceSet != null) {
+                val kotlinSources = project.getKaptGeneratedKotlinSourcesDirectory(classfileAptSourceSet).get().asFile.absolutePath
+                val apOptions = kaptExtension.getAdditionalArguments().toList().toMap() +
+                        (Kapt3GradleSubplugin.KAPT_KOTLIN_GENERATED to kotlinSources)
+                compilerPluginOptions.addPluginArgument(KAPT_SUBPLUGIN_ID, SubpluginOption("apoptions", encodeList(apOptions)))
+                compilerPluginOptions.addPluginArgument(KAPT_SUBPLUGIN_ID, SubpluginOption("classfileApt", "true"))
+                val cacheSize = KaptProperties.getClassloadersCacheSize(project).get()
+                compilerPluginOptions.addPluginArgument(KAPT_SUBPLUGIN_ID, SubpluginOption("classfileAptCacheSize", "$cacheSize"))
             }
             return@provider compilerPluginOptions
         }

@@ -234,6 +234,20 @@ enum class KaptCliOption(
         cliToolOption = CliToolOption("-Kapt-header-mode", FLAG)
     ),
 
+    CLASSFILE_APT_OPTION(
+        "classfileApt",
+        "true | false",
+        "Run annotation processors over a model built from the stub task's classfiles, without stubs and javac (prototype)",
+        cliToolOption = CliToolOption("-Kapt-classfile-apt", FLAG)
+    ),
+
+    CLASSFILE_APT_CACHE_SIZE_OPTION(
+        "classfileAptCacheSize",
+        "<number>",
+        "Size of the processor class loader cache of annotation processing over classfiles, 0 (default) means no cache",
+        cliToolOption = CliToolOption("-Kapt-classfile-apt-cache-size", VALUE)
+    ),
+
     STUB_GENERATION_SCHEME_OPTION(
         "stubGenerationScheme",
         "<direct|jtree>",
