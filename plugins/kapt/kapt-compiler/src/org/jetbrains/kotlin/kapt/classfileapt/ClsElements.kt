@@ -5,8 +5,6 @@
 
 package org.jetbrains.kotlin.kapt.classfileapt
 
-import org.jetbrains.kotlin.ir.declarations.IrClass
-import org.jetbrains.kotlin.ir.declarations.IrDeclaration
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.tree.ClassNode
 import org.jetbrains.org.objectweb.asm.tree.FieldNode
@@ -103,13 +101,13 @@ internal class ClsPackageElement(env: ClsEnv, val name: String) : ClsElement(env
 
 /**
  * A class of the model. [isSource] classes are module classes, shown as javac shows their stubs; the others are library and JDK
- * classes, shown as javac's `ClassReader` shows classfiles. [irClass] is the origin of a module class compiled in this run.
+ * classes, shown as javac's `ClassReader` shows classfiles. [origin] is what the stub task kept of a module class's origins.
  */
 internal class ClsTypeElement(
     env: ClsEnv,
     val node: ClassNode,
     val isSource: Boolean,
-    val irClass: IrClass?,
+    val origin: ClsClassOrigin?,
     private val bytes: ByteArray?,
 ) : ClsElement(env), TypeElement {
     /** This class's own entry in its InnerClasses attribute, if it is not top-level. */
@@ -122,7 +120,7 @@ internal class ClsTypeElement(
     /** A non-static nested class. */
     val isInner: Boolean by lazy {
         if (innerEntry?.outerName == null) return@lazy false
-        if (irClass != null) return@lazy irClass.isInner
+        if (origin != null) return@lazy origin.isInner
         val outer = enclosingClass
         innerEntry.access and Opcodes.ACC_STATIC == 0 && outer != null && outer.node.access and Opcodes.ACC_INTERFACE == 0
     }
@@ -248,7 +246,7 @@ internal class ClsExecutableElement(
     private val signature: MethodSignature?,
     private val parametersProvider: (ClsExecutableElement) -> List<ClsParameterSpec>,
     private val isVarargs: Boolean,
-    val origin: IrDeclaration?,
+    val origin: ClsMethodOrigin?,
 ) : ClsElement(env), ExecutableElement {
     private val typeParams: List<ClsTypeParameterElement> by lazy {
         signature?.typeParameters.orEmpty().map { ClsTypeParameterElement(env, this, it) }

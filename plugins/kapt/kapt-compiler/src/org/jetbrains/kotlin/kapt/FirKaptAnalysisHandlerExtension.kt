@@ -26,9 +26,8 @@ import org.jetbrains.kotlin.kapt.base.util.KaptBaseError
 import org.jetbrains.kotlin.kapt.base.util.KaptLogger
 import org.jetbrains.kotlin.kapt.base.util.info
 import org.jetbrains.kotlin.kapt.base.util.runMemoryLeakDetection
-import org.jetbrains.kotlin.kapt.classfileapt.ClsEnv
-import org.jetbrains.kotlin.kapt.classfileapt.ClsProcessorLoader
-import org.jetbrains.kotlin.kapt.classfileapt.ClsRunner
+import org.jetbrains.kotlin.kapt.classfileapt.ClsKapt
+import org.jetbrains.kotlin.kapt.classfileapt.ClsOriginWriter
 import org.jetbrains.kotlin.kapt.stubs.KaptStubConverter
 import org.jetbrains.kotlin.kapt.stubs.KaptStubConverter.KaptStub
 import org.jetbrains.kotlin.kapt.util.CompilerConfigurationBackedKaptLogger
@@ -75,8 +74,9 @@ open class FirKaptAnalysisHandlerExtension(
             logger.info(options.logString())
         }
 
-        if (options[KaptFlag.CLASSFILE_APT] && options.mode.generateStubs && options.mode.runAnnotationProcessing) {
-            return runClassfileAnnotationProcessing(configuration)
+        if (options[KaptFlag.CLASSFILE_APT] && options.incrementalDataOutputDir == null) {
+            logger.error("Annotation processing over classfiles needs the incremental data directory (the 'incrementalData' option)")
+            return false
         }
 
         if (options.mode.generateStubs) {
@@ -92,7 +92,9 @@ open class FirKaptAnalysisHandlerExtension(
             }
             val disposable = Disposer.newDisposable("K2KaptSession.project")
             try {
-                contextForStubGeneration(disposable, updatedConfiguration)?.use(::generateKotlinSourceStubs)
+                contextForStubGeneration(disposable, updatedConfiguration)?.use { kaptContext ->
+                    if (options[KaptFlag.CLASSFILE_APT]) writeClassfilesAndOrigins(kaptContext) else generateKotlinSourceStubs(kaptContext)
+                }
             } finally {
                 disposeRootInWriteAction(disposable)
             }
@@ -103,6 +105,8 @@ open class FirKaptAnalysisHandlerExtension(
         createProcessorLoader().use { processorLoader ->
             val processors = processorLoader.loadProcessors()
             if (processors.processors.isEmpty()) return true
+
+            if (options[KaptFlag.CLASSFILE_APT]) return runClassfileAnnotationProcessing(configuration, processors)
 
             val kaptContext = KaptContext(options, false, logger)
 
@@ -155,53 +159,30 @@ open class FirKaptAnalysisHandlerExtension(
     }
 
     /**
-     * Runs the stub task's compilation as for stubs, keeps its classfiles for the incremental compilation as for stubs, and then runs
-     * the processors over a model of the classfiles instead of writing stubs and running javac.
+     * The stub task with annotation processing over classfiles: instead of Java stubs, the classfiles (kept for the incremental
+     * compilation as for stubs) and, next to where the stubs would be, the origin files with what the model needs that classfiles lack.
      */
-    private fun runClassfileAnnotationProcessing(configuration: CompilerConfiguration): Boolean {
-        val updatedConfiguration = configuration.copy().apply {
-            skipBodies = true
-            @OptIn(CompilerConfiguration.Internals::class)
-            registerExtensionStorage()
-        }
-        val disposable = Disposer.newDisposable("K2KaptSession.project")
-        try {
-            val start = System.currentTimeMillis()
-            val kaptContext = contextForStubGeneration(disposable, updatedConfiguration) ?: return true
-            kaptContext.use {
-                logger.info { "Classfile annotation processing: the compiler took ${System.currentTimeMillis() - start} ms" }
-                saveIncrementalData(kaptContext)
-                val processingStart = System.currentTimeMillis()
-                clearGeneratedOutput()
-                ClsProcessorLoader.load(options, logger).use { loaded ->
-                    if (loaded.processors.isEmpty()) return true
-                    ClsEnv(kaptContext).use { env ->
-                        val succeeded = try {
-                            ClsRunner(options, logger, env).run(loaded.processors)
-                        } catch (e: Throwable) {
-                            logger.exception(e)
-                            false
-                        }
-                        logger.info { "Classfile annotation processing took ${System.currentTimeMillis() - processingStart} ms" }
-                        return succeeded
-                    }
-                }
-            }
-        } finally {
-            disposeRootInWriteAction(disposable)
-        }
+    private fun writeClassfilesAndOrigins(kaptContext: KaptContextForStubGeneration) {
+        val [originsTime, count] = measureTimeMillis { ClsOriginWriter(kaptContext, logger).write() }
+        logger.info { "Classfile annotation processing: origins of $count classes written in $originsTime ms" }
+
+        val [saveIncrementalDataTime] = measureTimeMillis { saveIncrementalData(kaptContext) }
+        logger.info { "Incremental data saving took $saveIncrementalDataTime ms" }
     }
 
-    /** Every run over classfiles processes all classes, so it starts from empty output directories, as KAPT's full rebuild does. */
-    private fun clearGeneratedOutput() {
-        val kept = listOfNotNull(options.incrementalDataOutputDir, options.stubsOutputDir).map { it.canonicalFile } +
-                options.compiledSources.map { it.canonicalFile }
-        for (dir in listOfNotNull(options.sourcesOutputDir, options.classesOutputDir, options.getKotlinGeneratedSourcesDirectory())) {
-            val canonical = dir.canonicalFile
-            if (kept.any { canonical.startsWith(it) || it.startsWith(canonical) }) continue
-            canonical.listFiles()?.forEach { it.deleteRecursively() }
-            canonical.mkdirs()
+    /** Annotation processing over the classfiles and origin files of the stubs mode, without javac. */
+    private fun runClassfileAnnotationProcessing(configuration: CompilerConfiguration, processors: LoadedProcessors): Boolean {
+        try {
+            ClsKapt.process(options, logger, processors.processors, configuration.get(JVMConfigurationKeys.JDK_HOME))
+        } catch (error: KaptBaseError) {
+            error.cause?.let { logger.exception(it) }
+            return false
+        } catch (thr: Throwable) {
+            logger.exception(thr)
+            return false
         }
+        runMemoryLeakDetection(options, processors, logger)
+        return true
     }
 
     private fun contextForStubGeneration(disposable: Disposable, configuration: CompilerConfiguration): KaptContextForStubGeneration? {

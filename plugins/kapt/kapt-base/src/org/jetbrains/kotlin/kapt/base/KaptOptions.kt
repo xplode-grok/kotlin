@@ -50,10 +50,6 @@ class KaptOptions(
 ) : KaptFlags {
     override fun get(flag: KaptFlag) = flags[flag]
 
-    // The size of the processor class loader cache of annotation processing over classfiles (`kapt.classloaders.cache.size`).
-    // Not a constructor parameter: the kapt task's worker calls the only constructor reflectively.
-    var classfileAptCacheSize: Int = 0
-
     class Builder {
         var projectBaseDir: File? = null
         val compileClasspath: MutableList<File> = mutableListOf()
@@ -85,7 +81,6 @@ class KaptOptions(
         var stubWriterThreads: Int = 1
         var processorsStatsReportFile: File? = null
         var fileReadHistoryReportFile: File? = null
-        var classfileAptCacheSize: Int = 0
 
         fun build(): KaptOptions {
             val sourcesOutputDir = this.sourcesOutputDir ?: error("'sourcesOutputDir' must be set")
@@ -102,7 +97,7 @@ class KaptOptions(
                 separateClassloaderForProcessors = emptySet(),
                 processorsStatsReportFile = processorsStatsReportFile,
                 fileReadHistoryReportFile = fileReadHistoryReportFile
-            ).also { it.classfileAptCacheSize = classfileAptCacheSize }
+            )
         }
     }
 

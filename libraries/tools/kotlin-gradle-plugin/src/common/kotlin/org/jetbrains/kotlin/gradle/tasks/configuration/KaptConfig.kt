@@ -8,9 +8,11 @@
 package org.jetbrains.kotlin.gradle.tasks.configuration
 
 import org.gradle.api.Project
+import org.gradle.api.artifacts.ExternalModuleDependency
 import org.gradle.api.artifacts.type.ArtifactTypeDefinition
 import org.gradle.api.file.FileCollection
 import org.gradle.api.provider.Provider
+import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskProvider
 import org.jetbrains.kotlin.gradle.dsl.KaptExtensionConfig
 import org.jetbrains.kotlin.gradle.dsl.topLevelExtension
@@ -220,8 +222,28 @@ internal class KaptWithoutKotlincConfig : KaptConfig<KaptWithoutKotlincTask> {
                     it.add(project.topLevelExtension.coreKotlinLibrariesVersion.map { version ->
                         project.dependencies.kotlinDependency("kotlin-stdlib", version)
                     })
+                    // Annotation processing over classfiles reads them with the compiler's ASM.
+                    if (KaptProperties.isClassfileApt(project).get()) {
+                        it.add(project.provider {
+                            val compiler = "org.jetbrains.kotlin:kotlin-compiler-embeddable:${project.getKotlinPluginVersion()}"
+                            (project.dependencies.create(compiler) as ExternalModuleDependency).apply { isTransitive = false }
+                        })
+                    }
                 })
             }
+
+        // With kapt.classfile.apt, the processors run over the stub task's classfiles and origin files, without javac.
+        if (KaptProperties.isClassfileApt(project).get()) {
+            configureTask { task ->
+                val classes = kaptGenerateStubsTask.flatMap { it.destinationDirectory }
+                task.classfileApt.set(true)
+                task.classfileAptClasses.set(classes)
+                task.inputs.property("kapt.classfile.apt", true)
+                task.inputs.files(classes, kaptGenerateStubsTask.flatMap { it.stubsDir })
+                    .withPropertyName("classfileAptStubs")
+                    .withPathSensitivity(PathSensitivity.RELATIVE)
+            }
+        }
 
         configureTask { task ->
             task.addJdkClassesToClasspath.set(

@@ -99,13 +99,6 @@ abstract class KaptGenerateStubsTask @Inject constructor(
     @get:Internal
     abstract val kotlinCompileDestinationDirectory: DirectoryProperty
 
-    /**
-     * With `kapt.classfile.apt`, the directories the processors write to: the task runs them over its classfiles, and the kapt task is
-     * skipped. Empty otherwise.
-     */
-    @get:OutputDirectories
-    internal abstract val classfileAptOutputDirectories: ConfigurableFileCollection
-
     override val incrementalProps: List<FileCollection>
         get() = listOf(
             sources,

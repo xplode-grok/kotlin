@@ -6,21 +6,10 @@
 package org.jetbrains.kotlin.kapt.classfileapt
 
 import kotlinx.kapt.KaptIgnored
-import org.jetbrains.kotlin.config.JVMConfigurationKeys
-import org.jetbrains.kotlin.ir.declarations.IrClass
-import org.jetbrains.kotlin.ir.declarations.IrFunction
-import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
-import org.jetbrains.kotlin.ir.types.classFqName
-import org.jetbrains.kotlin.ir.util.isEnumClass
-import org.jetbrains.kotlin.ir.util.isInterface
-import org.jetbrains.kotlin.kapt.KaptContextForStubGeneration
-import org.jetbrains.kotlin.kapt.base.KaptFlag
-import org.jetbrains.kotlin.kapt.stubs.KaptLineMappingCollector
+import org.jetbrains.kotlin.kapt.base.KaptOptions
+import org.jetbrains.kotlin.kapt.base.stubs.KotlinPosition
 import org.jetbrains.kotlin.kapt.stubs.MemberData
 import org.jetbrains.kotlin.kapt.stubs.MembersPositionComparator
-import org.jetbrains.kotlin.kapt.stubs.getParametersInfo
-import org.jetbrains.kotlin.kapt.util.isDefaultInterfaceMethod
-import org.jetbrains.kotlin.load.java.JvmAbi
 import org.jetbrains.org.objectweb.asm.ClassReader
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.Type
@@ -41,18 +30,35 @@ import javax.lang.model.type.TypeKind
 import javax.lang.model.type.TypeMirror
 
 /**
- * The classes of the model and how javac would show them. Module classes are the class nodes of the stub task's codegen
- * ([KaptContextForStubGeneration.compiledClasses]), shown as javac shows their stubs: the stub converter's rules, with what class nodes
- * lack taken from the converter's sources (origins, FIR). Classes of an incremental run that were not recompiled are the classfiles in
- * the incremental data directory, shown by the same rules without origins. Library and JDK classes are read from the classpath and the
- * JDK image, shown as javac's `ClassReader` shows them.
+ * The classes of the model and how javac would show them. Module classes are the stub task's classfiles in the incremental data
+ * directory ([KaptOptions.incrementalDataOutputDir]), shown as javac shows their stubs: the stub converter's rules, with what classfiles
+ * lack read from the origin files the stub task wrote into the stubs directory ([ClsClassOrigin]). A classfile without an origin file is
+ * not shown, as the converter writes no stub for a class without an `IrClass` origin. Library and JDK classes are read from the classpath
+ * and the JDK image of [jdkHome] (the running JVM's if null), shown as javac's `ClassReader` shows them.
  */
-internal class ClsEnv(val kaptContext: KaptContextForStubGeneration) : Closeable {
-    val options = kaptContext.options
-    private val stripMetadata = options[KaptFlag.STRIP_METADATA]
+internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
+    private val originsDir: File = options.stubsOutputDir
 
-    private val moduleNodes: Map<String, ClassNode> = LinkedHashMap<String, ClassNode>().apply {
-        for (node in kaptContext.compiledClasses) put(node.name, node)
+    /** The module's classfiles, by internal name, sorted. */
+    private val moduleNodes: Map<String, ClassNode> = run {
+        val dir = options.incrementalDataOutputDir ?: error("Annotation processing over classfiles needs the incremental data directory")
+        val names = ArrayList<Pair<String, File>>()
+        if (dir.isDirectory) {
+            dir.walkTopDown().filter { it.isFile && it.name.endsWith(".class") }.forEach { file ->
+                val name = file.relativeTo(dir).invariantSeparatorsPath.removeSuffix(".class")
+                if (!name.startsWith("META-INF/")) names += name to file
+            }
+        }
+        names.sortBy { it.first }
+        names.associateTo(LinkedHashMap()) { [name, file] ->
+            name to ClassNode().also { ClassReader(file.readBytes()).accept(it, ClassReader.SKIP_CODE or ClassReader.SKIP_FRAMES) }
+        }
+    }
+
+    private val origins = HashMap<String, ClsClassOrigin?>()
+
+    private fun originOf(internalName: String): ClsClassOrigin? = origins.getOrPut(internalName) {
+        ClsClassOrigin.fileOf(originsDir, internalName).takeIf { it.isFile }?.let { ClsClassOrigin.read(it) }
     }
 
     private val nonExistentClass: ClassNode = ClassNode().apply {
@@ -64,32 +70,17 @@ internal class ClsEnv(val kaptContext: KaptContextForStubGeneration) : Closeable
         methods.add(MethodNode(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null))
     }
 
-    /** Classfiles of the module in the incremental data directory that this run did not compile. */
-    private val cleanFiles: Map<String, File> = run {
-        val dir = options.incrementalDataOutputDir ?: return@run emptyMap()
-        if (!dir.isDirectory) return@run emptyMap()
-        val result = LinkedHashMap<String, File>()
-        dir.walkTopDown().filter { it.isFile && it.name.endsWith(".class") }.forEach { file ->
-            val name = file.relativeTo(dir).invariantSeparatorsPath.removeSuffix(".class")
-            if (name !in moduleNodes && !name.startsWith("META-INF/")) result[name] = file
-        }
-        result
-    }
-
     private val classpath = ClasspathIndex(options.compileClasspath)
-    private val jdk: JdkImage? = JdkImage.open(kaptContext.configuration.get(JVMConfigurationKeys.JDK_HOME))
+    private val jdk: JdkImage? = JdkImage.open(jdkHome)
 
     private val typeElements = HashMap<String, ClsTypeElement?>()
     private val packages = HashMap<String, ClsPackageElement>()
     private val missingClasses = HashMap<String, ClsTypeElement>()
     private val rawTypes = HashMap<ClsTypeElement, ClsDeclaredType>()
-    private val lineMappings = KaptLineMappingCollector(kaptContext)
-    private val registeredForPositions = HashSet<String>()
-    val firInitializers = ClsFirInitializers(kaptContext)
 
     /** The root elements of the first round: the module's top-level classes, as javac gets them from the stubs. */
     val sourceRoots: List<ClsTypeElement> by lazy {
-        val names = moduleNodes.keys + cleanFiles.keys + NON_EXISTENT_CLASS
+        val names = moduleNodes.keys + NON_EXISTENT_CLASS
         names.mapNotNull { name -> typeElement(name)?.takeIf { it.isSource && it.innerEntry == null } }
     }
 
@@ -105,23 +96,16 @@ internal class ClsEnv(val kaptContext: KaptContextForStubGeneration) : Closeable
 
     private fun loadTypeElement(internalName: String): ClsTypeElement? {
         moduleNodes[internalName]?.let { node ->
-            val irClass = kaptContext.origins[node]?.declaration as? IrClass ?: return null
+            val origin = originOf(internalName) ?: return null
             if (!isVisibleSourceClass(node)) return null
-            return ClsTypeElement(this, node, isSource = true, irClass = irClass, bytes = null)
+            return ClsTypeElement(this, node, isSource = true, origin = origin, bytes = null)
         }
-        if (internalName == NON_EXISTENT_CLASS) return ClsTypeElement(this, nonExistentClass, isSource = true, irClass = null, bytes = null)
-        cleanFiles[internalName]?.let { file ->
-            val node = ClassNode()
-            // With code: parameter names come from the local variable tables, as for the classes compiled in this run.
-            ClassReader(file.readBytes()).accept(node, ClassReader.SKIP_FRAMES)
-            if (!isVisibleSourceClass(node)) return null
-            return ClsTypeElement(this, node, isSource = true, irClass = null, bytes = null)
-        }
+        if (internalName == NON_EXISTENT_CLASS) return ClsTypeElement(this, nonExistentClass, isSource = true, origin = null, bytes = null)
         val bytes = jdk?.read(internalName) ?: classpath.read(internalName) ?: return null
         val node = ClassNode()
         ClassReader(bytes).accept(node, ClassReader.SKIP_CODE or ClassReader.SKIP_FRAMES)
         if (node.access and Opcodes.ACC_SYNTHETIC != 0) return null
-        return ClsTypeElement(this, node, isSource = false, irClass = null, bytes = bytes)
+        return ClsTypeElement(this, node, isSource = false, origin = null, bytes = bytes)
     }
 
     /** The converter writes no stub for synthetic, local and anonymous classes, nor for the classes of enum entries. */
@@ -140,7 +124,7 @@ internal class ClsEnv(val kaptContext: KaptContextForStubGeneration) : Closeable
             name = internalName
             superName = "java/lang/Object"
         }
-        ClsTypeElement(this, node, isSource = false, irClass = null, bytes = null)
+        ClsTypeElement(this, node, isSource = false, origin = null, bytes = null)
     }
 
     /** A class by its canonical name, resolved as javac resolves a qualified name: the first prefix that is a class, then members. */
@@ -163,13 +147,13 @@ internal class ClsEnv(val kaptContext: KaptContextForStubGeneration) : Closeable
     fun packageExists(name: String): Boolean {
         val path = name.replace('.', '/')
         return moduleNodes.keys.any { it.substringBeforeLast('/', "") == path } || classpath.hasPackage(path) ||
-                jdk?.hasPackage(path) == true || cleanFiles.keys.any { it.substringBeforeLast('/', "") == path }
+                jdk?.hasPackage(path) == true
     }
 
     fun packageMembers(name: String): List<Element> {
         val path = name.replace('.', '/')
         val names = LinkedHashSet<String>()
-        (moduleNodes.keys + cleanFiles.keys).filterTo(names) { it.substringBeforeLast('/', "") == path }
+        moduleNodes.keys.filterTo(names) { it.substringBeforeLast('/', "") == path }
         jdk?.classesIn(path)?.let { names += it }
         names += classpath.classesIn(path)
         return names.mapNotNull { typeElement(it) }.filter { it.innerEntry == null }
@@ -250,8 +234,11 @@ internal class ClsEnv(val kaptContext: KaptContextForStubGeneration) : Closeable
         val isEnum = node.access and Opcodes.ACC_ENUM != 0
         if (isEnum) access = access and Opcodes.ACC_FINAL.inv()
         val outer = element.enclosingClass
-        val irClass = element.irClass
-        val outerIsInterface = (irClass?.parent as? IrClass)?.isInterface ?: (outer != null && outer.node.access and Opcodes.ACC_INTERFACE != 0)
+        val outerIsInterface = when (element.origin?.parentKind) {
+            ClsClassOrigin.PARENT_INTERFACE -> true
+            ClsClassOrigin.PARENT_CLASS -> false
+            else -> outer != null && outer.node.access and Opcodes.ACC_INTERFACE != 0
+        }
         if (nested && outerIsInterface) {
             access = (access or Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC) and Opcodes.ACC_PRIVATE.inv() and Opcodes.ACC_PROTECTED.inv()
         } else if (nested && !element.isInner) {
@@ -389,7 +376,10 @@ internal class ClsEnv(val kaptContext: KaptContextForStubGeneration) : Closeable
         val node = element.node
         val isEnum = element.kind == ElementKind.ENUM
         val isAnnotation = node.access and Opcodes.ACC_ANNOTATION != 0
-        val classPosition = position(node)
+        val origin = element.origin
+        // The origin file keeps offsets in the class's source file only: one path stands for that file.
+        val classPosition = if (origin?.hasPosition == true) KotlinPosition("", false, 0) else null
+        fun position(offset: Int?) = offset?.takeIf { it != ClsClassOrigin.NO_OFFSET }?.let { KotlinPosition("", false, it) }
 
         val enumConstants = node.fields.filter { it.access and Opcodes.ACC_ENUM != 0 }.mapNotNull { sourceField(element, it) }
 
@@ -399,7 +389,7 @@ internal class ClsEnv(val kaptContext: KaptContextForStubGeneration) : Closeable
             if (field.access and Opcodes.ACC_ENUM != 0) continue
             val converted = sourceField(element, field) ?: continue
             members += converted
-            data[converted] = MemberData(field.name, field.desc, position(node, field))
+            data[converted] = MemberData(field.name, field.desc, position(origin?.fields[field.name]?.offset))
         }
         var implicitEnumMethods: List<ClsElement> = emptyList()
         for (method in node.methods) {
@@ -407,7 +397,7 @@ internal class ClsEnv(val kaptContext: KaptContextForStubGeneration) : Closeable
             if (isAnnotation && method.access and Opcodes.ACC_STATIC != 0) continue
             val converted = sourceMethod(element, method) ?: continue
             members += converted
-            data[converted] = MemberData(method.name, method.desc, position(node, method))
+            data[converted] = MemberData(method.name, method.desc, position(origin?.methods[method.name + method.desc]?.offset))
         }
         if (isEnum) {
             implicitEnumMethods = node.methods.filter { isImplicitEnumMethod(node, it) }.map { implicitEnumMethod(element, it) }
@@ -417,7 +407,7 @@ internal class ClsEnv(val kaptContext: KaptContextForStubGeneration) : Closeable
             val nested = typeElement(inner.name) ?: continue
             if (!nested.isSource) continue
             members += nested
-            data[nested] = MemberData(inner.name, Type.getObjectType(inner.name).descriptor, position(nested.node))
+            data[nested] = MemberData(inner.name, Type.getObjectType(inner.name).descriptor, position(origin?.nestedOffsets[inner.name]))
         }
         val sorted = members.sortedWith(MembersPositionComparator(classPosition, data))
         // javac enters member classes first, then the implicit enum methods, then the stub's declarations in order.
@@ -444,12 +434,11 @@ internal class ClsEnv(val kaptContext: KaptContextForStubGeneration) : Closeable
         if (owner.node.access and Opcodes.ACC_INTERFACE != 0 || isEnumConstant) {
             flags = flags or Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL
         }
-        val origin = kaptContext.origins[field]?.declaration
         return ClsVariableElement(
             this, owner, field.name, if (isEnumConstant) ElementKind.ENUM_CONSTANT else ElementKind.FIELD, flags,
-            sourceAnnotations(field.access, field.visibleAnnotations, field.invisibleAnnotations, override = false),
+            sourceAnnotations(owner, field.access, field.visibleAnnotations, field.invisibleAnnotations, override = false),
             { typeOfDescriptor(field.signature ?: field.desc, owner) },
-            if (isEnumConstant) null else firInitializers.stubConstant(field, origin),
+            if (isEnumConstant) null else owner.origin?.fields[field.name]?.stubConstant,
             field,
         )
     }
@@ -457,14 +446,14 @@ internal class ClsEnv(val kaptContext: KaptContextForStubGeneration) : Closeable
     private fun sourceMethod(owner: ClsTypeElement, method: MethodNode): ClsExecutableElement? {
         val node = owner.node
         if (isIgnored(method.invisibleAnnotations)) return null
-        val declaration = kaptContext.origins[method]?.declaration as? IrFunction
-        if (owner.irClass != null && declaration == null) return null
-        if (owner.irClass == null && method.name == "<clinit>") return null
+        val declaration = owner.origin?.methods[method.name + method.desc]
+        if (owner.origin != null && declaration == null) return null
+        if (owner.origin == null && method.name == "<clinit>") return null
         val isAnnotationHolderForProperty = method.access and Opcodes.ACC_SYNTHETIC != 0 && method.access and Opcodes.ACC_STATIC != 0 &&
-                method.name.endsWith(JvmAbi.ANNOTATED_PROPERTY_METHOD_NAME_SUFFIX)
+                method.name.endsWith(ANNOTATED_PROPERTY_METHOD_NAME_SUFFIX)
         if (method.access and Opcodes.ACC_SYNTHETIC != 0 && !isAnnotationHolderForProperty) return null
 
-        val isOverride = declaration is IrSimpleFunction && isJvmOverride(declaration)
+        val isOverride = declaration?.isOverride == true
         val isConstructor = method.name == "<init>"
         val isEnum = node.access and Opcodes.ACC_ENUM != 0
         val access = if (isEnum && isConstructor) method.access and VISIBILITY_MASK.inv() else method.access
@@ -476,60 +465,39 @@ internal class ClsEnv(val kaptContext: KaptContextForStubGeneration) : Closeable
         if (isEnum && isConstructor) flags = flags or Opcodes.ACC_PRIVATE
 
         val signature = method.signature?.let { SignatureReader(it).methodSignature() }
-        val infos = if (declaration != null) {
-            method.getParametersInfo(node, owner.irClass?.isInner == true, declaration).map { Triple(it.name, it.type, it) }
-        } else {
-            cleanParametersInfo(owner, method)
-        }
-        val varargIndex = infos.lastIndex.takeIf { it >= 0 && method.access and Opcodes.ACC_VARARGS != 0 && infos[it].second.sort == Type.ARRAY }
+        // The stub's parameters: the last ones of the descriptor (`getParametersInfo` drops an enum constructor's name and ordinal and
+        // an inner class constructor's outer instance), named as the origin file says.
+        val descriptorTypes = Type.getArgumentTypes(method.desc)
+        val rawNames = declaration?.parameterNames ?: descriptorTypes.indices.map { "p$it" }
+        val rawTypes = descriptorTypes.takeLast(rawNames.size)
+        val varargIndex = rawTypes.lastIndex.takeIf { it >= 0 && method.access and Opcodes.ACC_VARARGS != 0 && rawTypes[it].sort == Type.ARRAY }
 
         return ClsExecutableElement(
-            this, owner, method, flags, sourceAnnotations(method.access, method.visibleAnnotations, method.invisibleAnnotations, isOverride),
+            this, owner, method, flags,
+            sourceAnnotations(owner, method.access, method.visibleAnnotations, method.invisibleAnnotations, isOverride),
             signature,
             parametersProvider = { executable ->
-                val sigParameters = signature?.parameters?.takeIf { it.size >= infos.size }?.takeLast(infos.size)
-                infos.mapIndexed { index, [rawName, rawType, info] ->
+                val sigParameters = signature?.parameters?.takeIf { it.size >= rawNames.size }?.takeLast(rawNames.size)
+                rawNames.mapIndexed { index, rawName ->
                     val name = when {
                         rawName == "_" -> "p$index"
                         isValidIdentifier(rawName) -> rawName
                         else -> "p" + index + "_" + rawName.hashCode().ushr(1)
                     }
-                    val type = sigParameters?.get(index)?.let { typeOf(it, executable) } ?: typeOfDescriptor(rawType.descriptor, executable)
-                    val visible = (info as? org.jetbrains.kotlin.kapt.stubs.ParameterInfo)?.visibleAnnotations
-                        ?: method.visibleParameterAnnotations?.getOrNull(index)
-                    val invisible = (info as? org.jetbrains.kotlin.kapt.stubs.ParameterInfo)?.invisibleAnnotations
-                        ?: method.invisibleParameterAnnotations?.getOrNull(index)
-                    ClsParameterSpec(name, type, 0, sourceAnnotations(0, visible, invisible, override = false))
+                    val type = sigParameters?.get(index)?.let { typeOf(it, executable) }
+                        ?: typeOfDescriptor(rawTypes[index].descriptor, executable)
+                    val visible = method.visibleParameterAnnotations?.getOrNull(index)
+                    val invisible = method.invisibleParameterAnnotations?.getOrNull(index)
+                    ClsParameterSpec(name, type, 0, sourceAnnotations(owner, 0, visible, invisible, override = false))
                 }
             },
             isVarargs = varargIndex != null, origin = declaration,
         )
     }
 
-    /** [getParametersInfo] without an IR origin, for the classes of an incremental run that were not recompiled. */
-    private fun cleanParametersInfo(owner: ClsTypeElement, method: MethodNode): List<Triple<String, Type, Any?>> {
-        val isConstructor = method.name == "<init>"
-        val start = when {
-            isConstructor && owner.node.access and Opcodes.ACC_ENUM != 0 -> 2
-            isConstructor && owner.isInner -> 1
-            else -> 0
-        }
-        val types = Type.getArgumentTypes(method.desc)
-        val isAbstract = method.access and Opcodes.ACC_ABSTRACT != 0
-        val offset = if (method.access and Opcodes.ACC_STATIC != 0) 0 else 1
-        return (start until types.size).map { index ->
-            var name: String? = if (isAbstract && !isConstructor) method.parameters?.getOrNull(index - start)?.name else null
-            name = name ?: method.localVariables?.getOrNull(index + offset)?.name
-            if (name == null || name.startsWith("<") && name.endsWith(">")) name = "p${index - start}"
-            Triple(name, types[index], null)
-        }
-    }
-
-    private fun isJvmOverride(function: IrSimpleFunction): Boolean = when {
-        function.overriddenSymbols.isEmpty() -> false
-        function.annotations.none { it.type.classFqName?.asString() == "kotlin.jvm.JvmExposeBoxed" } -> true
-        else -> function.overriddenSymbols.any { it.owner.name == function.name }
-    }
+    private fun isDefaultInterfaceMethod(containingClass: ClassNode, methodAccess: Int): Boolean =
+        containingClass.access and Opcodes.ACC_INTERFACE != 0 &&
+                methodAccess and (Opcodes.ACC_ABSTRACT or Opcodes.ACC_STATIC or Opcodes.ACC_PRIVATE) == 0
 
     private fun isIgnored(annotations: List<AnnotationNode>?): Boolean =
         annotations?.any { Type.getType(it.desc).className == KaptIgnored::class.java.name } ?: false
@@ -541,10 +509,11 @@ internal class ClsEnv(val kaptContext: KaptContextForStubGeneration) : Closeable
     // ---------------------------------------------------------------------------------------------------------------------------------
     // Annotations
 
-    /** The converter's annotation rules (`convertModifiers`, `filterAndConvertAnnotation`). */
+    /** The converter's annotation rules (`convertModifiers`, `filterAndConvertAnnotation`) for a declaration of [owner]. */
     fun sourceAnnotations(
-        access: Int, visible: List<AnnotationNode>?, invisible: List<AnnotationNode>?, override: Boolean,
+        owner: ClsTypeElement, access: Int, visible: List<AnnotationNode>?, invisible: List<AnnotationNode>?, override: Boolean,
     ): List<ClsAnnotationMirror> {
+        val stripMetadata = owner.origin?.stripMetadata == true
         val result = ArrayList<ClsAnnotationMirror>()
         var seenOverride = false
         fun add(annotation: AnnotationNode) {
@@ -571,7 +540,7 @@ internal class ClsEnv(val kaptContext: KaptContextForStubGeneration) : Closeable
     fun annotationsOf(
         element: ClsTypeElement, access: Int, visible: List<AnnotationNode>?, invisible: List<AnnotationNode>?, override: Boolean,
     ): List<ClsAnnotationMirror> =
-        if (element.isSource) sourceAnnotations(access, visible, invisible, override) else rawAnnotations(visible, invisible)
+        if (element.isSource) sourceAnnotations(element, access, visible, invisible, override) else rawAnnotations(visible, invisible)
 
     fun annotationMirror(node: AnnotationNode): ClsAnnotationMirror {
         val type = typeOfDescriptor(node.desc, null)
@@ -617,43 +586,14 @@ internal class ClsEnv(val kaptContext: KaptContextForStubGeneration) : Closeable
     }
 
     // ---------------------------------------------------------------------------------------------------------------------------------
-    // Positions and documentation
-
-    private fun registerPositions(node: ClassNode) {
-        if (!registeredForPositions.add(node.name)) return
-        lineMappings.registerClass(node)
-        node.fields.forEach { lineMappings.registerField(node, it) }
-        node.methods.forEach { lineMappings.registerMethod(node, it) }
-    }
-
-    private fun position(node: ClassNode) = registerPositions(node).let { lineMappings.getPosition(node) }
-    private fun position(node: ClassNode, field: FieldNode) = registerPositions(node).let { lineMappings.getPosition(node, field) }
-    private fun position(node: ClassNode, method: MethodNode) = registerPositions(node).let { lineMappings.getPosition(node, method) }
-
-    /** The Kotlin file and offset of a module element, for messages. */
-    fun positionOf(element: Element): String? {
-        val position = when (element) {
-            is ClsTypeElement -> if (element.isSource) position(element.node) else null
-            is ClsExecutableElement -> if (element.owner.isSource) position(element.owner.node, element.method) else null
-            is ClsVariableElement -> {
-                val owner = element.enclosingElement
-                val field = element.field
-                when {
-                    owner is ClsTypeElement && field != null && owner.isSource -> position(owner.node, field)
-                    owner is ClsExecutableElement -> return positionOf(owner)
-                    else -> null
-                }
-            }
-            else -> null
-        } ?: return null
-        return position.path
-    }
+    // Documentation
 
     fun docComment(element: Element): String? = when (element) {
-        is ClsTypeElement -> element.irClass?.let { firInitializers.docComment(it) }
-        is ClsExecutableElement -> element.origin?.let { firInitializers.docComment(it) }
-        is ClsVariableElement -> element.field?.takeIf { element.kind == ElementKind.FIELD }
-            ?.let { kaptContext.origins[it]?.declaration }?.let { firInitializers.docComment(it) }
+        is ClsTypeElement -> element.origin?.kdoc
+        is ClsExecutableElement -> element.origin?.kdoc
+        is ClsVariableElement -> element.field?.takeIf { element.kind == ElementKind.FIELD }?.let { field ->
+            (element.enclosingElement as? ClsTypeElement)?.origin?.fields[field.name]?.kdoc
+        }
         else -> null
     }
 
@@ -664,6 +604,9 @@ internal class ClsEnv(val kaptContext: KaptContextForStubGeneration) : Closeable
 
     companion object {
         const val NON_EXISTENT_CLASS = "error/NonExistentClass"
+
+        /** `JvmAbi.ANNOTATED_PROPERTY_METHOD_NAME_SUFFIX`. */
+        private const val ANNOTATED_PROPERTY_METHOD_NAME_SUFFIX = "\$annotations"
 
         private const val VISIBILITY_MASK = Opcodes.ACC_PUBLIC or Opcodes.ACC_PRIVATE or Opcodes.ACC_PROTECTED
         private const val CLASS_MASK = VISIBILITY_MASK or Opcodes.ACC_FINAL or Opcodes.ACC_ABSTRACT or Opcodes.ACC_STATIC
