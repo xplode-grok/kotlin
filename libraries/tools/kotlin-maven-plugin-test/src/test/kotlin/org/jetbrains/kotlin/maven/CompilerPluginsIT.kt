@@ -66,7 +66,7 @@ class CompilerPluginsIT : KotlinMavenTestBase() {
         testProject("test-allopen-simple", mavenVersion) {
             workDir.resolve("src/main/kotlin/Derived.kt").writeText("package test\n\nclass Derived : OpenClass()\n")
             modifyPomXml {
-                // Jic make sure we don't inject the dependency in afterProjectRead
+                // We inject dependencies in the Mojo and in afterProjectRead, so make sure we are testing both can be disabled
                 findKotlinPlugin().getOrCreateChild("extensions").textContent = "true"
             }
 
