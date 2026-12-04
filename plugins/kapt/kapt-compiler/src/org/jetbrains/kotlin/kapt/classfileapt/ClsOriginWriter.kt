@@ -38,10 +38,10 @@ internal class ClsOriginWriter(private val kaptContext: KaptContextForStubGenera
         var count = 0
         for (node in kaptContext.compiledClasses) {
             val irClass = kaptContext.origins[node]?.declaration as? IrClass ?: continue
-            val file = ClsClassOrigin.fileOf(dir, node.name)
-            originOf(node, irClass).write(file)
-            count++
+            // Without an output there is no classfile, so the processing would never read the origin.
             val output = outputs[node.name] ?: continue
+            val file = ClsClassOrigin.fileOf(dir, node.name)
+            // Reported before it is written, as the IC transaction stashes away a file that exists when it is registered.
             configuration.fileMappingTracker?.let { tracker ->
                 if (output.generatedForCompilerPlugin) tracker.recordOutputFileGeneratedForPlugin(file)
                 else tracker.recordSourceFilesToOutputFileMapping(output.sourceFiles, file)
@@ -49,6 +49,8 @@ internal class ClsOriginWriter(private val kaptContext: KaptContextForStubGenera
             if (configuration.reportOutputFiles) {
                 logger.configuration.reportOutput(OutputMessageUtil.formatOutputMessage(output.sourceFiles, file))
             }
+            originOf(node, irClass).write(file)
+            count++
         }
         return count
     }
