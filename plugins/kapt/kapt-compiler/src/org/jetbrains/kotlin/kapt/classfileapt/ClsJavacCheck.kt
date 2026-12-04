@@ -31,8 +31,8 @@ internal object ClsJavacCheck {
      */
     fun needsJavacInStubTask(options: KaptOptions, logger: KaptLogger): Boolean? {
         val result = check(options)
-        for ([processor, reference] in result.flagged) {
-            logger.info { "Classfile annotation processing: falling back to stubs and javac: $processor references $reference" }
+        for (flagged in result.flagged) {
+            logger.info { "Classfile annotation processing: falling back to stubs and javac: ${flagged.describe()}" }
         }
         logger.info {
             "Classfile annotation processing: javac check took ${result.millis} ms " +
@@ -41,9 +41,10 @@ internal object ClsJavacCheck {
         val needsJavac = result.flagged.isNotEmpty()
         val stubsDir = options.stubsOutputDir
         if (stubsDir.isDirectory && stubsDir.walkTopDown().any { it.isFile } && hasJavaStubs(stubsDir) != needsJavac) {
+            val now = result.flagged.firstOrNull()?.let { "stubs and javac, ${it.describe()}" } ?: "classfiles"
             logger.error(
-                "Classfile annotation processing: the processors' need for javac changed since the last build " +
-                        "(now: ${if (needsJavac) "stubs and javac" else "classfiles"}); run a clean build"
+                "Classfile annotation processing: the processors' need for javac changed since the last build (now: $now); " +
+                        "run a clean build"
             )
             return null
         }
@@ -57,14 +58,22 @@ internal object ClsJavacCheck {
     fun checkInKaptTask(options: KaptOptions, logger: KaptLogger) {
         val result = check(options)
         logger.info { "Classfile annotation processing: javac guard took ${result.millis} ms" }
-        val [processor, reference] = result.flagged.firstOrNull() ?: return
-        val message = "Classfile annotation processing: $processor needs javac (it references $reference), " +
+        val flagged = result.flagged.firstOrNull() ?: return
+        val message = "Classfile annotation processing: ${flagged.describe()}, so it needs javac, " +
                 "but the stub task wrote no Java stubs; run a clean build"
         logger.error(message)
         error(message)
     }
 
-    private class Result(val flagged: List<Pair<String, String>>, val millis: Long, val processors: Int, val classes: Int)
+    private class Result(val flagged: List<Flagged>, val millis: Long, val processors: Int, val classes: Int)
+
+    /** A processor that needs javac: the first javac class its entry references, and the class of the entry that references it. */
+    private class Flagged(val processor: String, val reference: JavacReference) {
+        fun describe(): String = "$processor references ${reference.javacClass}" +
+                if (reference.fromClass != processor) " (in ${reference.fromClass})" else ""
+    }
+
+    private class JavacReference(val javacClass: String, val fromClass: String)
 
     private fun check(options: KaptOptions): Result {
         val start = System.currentTimeMillis()
@@ -72,9 +81,9 @@ internal object ClsJavacCheck {
             if (options[KaptFlag.INCLUDE_COMPILE_CLASSPATH]) addAll(options.compileClasspath)
         }.toList()
         val names = options.processors.ifEmpty { serviceNames(classpath) }
-        val entries = LinkedHashMap<File, String?>()
+        val entries = LinkedHashMap<File, JavacReference?>()
         var classes = 0
-        val flagged = ArrayList<Pair<String, String>>()
+        val flagged = ArrayList<Flagged>()
         URLClassLoader(classpath.map { it.toURI().toURL() }.toTypedArray(), null).use { loader ->
             for (name in names) {
                 val path = name.replace('.', '/') + ".class"
@@ -84,7 +93,7 @@ internal object ClsJavacCheck {
                     classes += count
                     found
                 }
-                if (reference != null) flagged += name to reference
+                if (reference != null) flagged += Flagged(name, reference)
             }
         }
         return Result(flagged, System.currentTimeMillis() - start, names.size, classes)
@@ -115,27 +124,28 @@ internal object ClsJavacCheck {
         else -> null
     }
 
-    /** The number of classes read and the first class that references javac's API, if any. */
-    private fun javacReference(entry: File): Pair<Int, String?> {
+    /** The number of classes read and the first reference to javac's API in the entry's classes, if any. */
+    private fun javacReference(entry: File): Pair<Int, JavacReference?> {
         var count = 0
-        fun check(bytes: ByteArray): Boolean {
+        fun check(bytes: ByteArray, path: String): JavacReference? {
             count++
             val text = String(bytes, Charsets.ISO_8859_1)
-            return JAVAC_PACKAGES.any { text.contains(it) }
+            val start = JAVAC_PACKAGES.map { text.indexOf(it) }.filter { it >= 0 }.minOrNull() ?: return null
+            // The internal name runs to the end of the constant (`;` of a descriptor, `<` of a signature, or the next constant's bytes).
+            var end = start
+            while (end < text.length && text[end].let { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "/\$_" }) end++
+            return JavacReference(text.substring(start, end).replace('/', '.'), path.removeSuffix(".class").replace('/', '.'))
         }
         if (entry.isDirectory) {
             for (file in entry.walkTopDown()) {
-                if (file.isFile && file.name.endsWith(".class") && check(file.readBytes())) {
-                    return count to file.relativeTo(entry).invariantSeparatorsPath.removeSuffix(".class").replace('/', '.')
-                }
+                if (!file.isFile || !file.name.endsWith(".class")) continue
+                check(file.readBytes(), file.relativeTo(entry).invariantSeparatorsPath)?.let { return count to it }
             }
         } else if (entry.isFile) {
             ZipFile(entry).use { zip ->
                 for (zipEntry in zip.entries()) {
                     if (!zipEntry.name.endsWith(".class")) continue
-                    if (check(zip.getInputStream(zipEntry).use { it.readBytes() })) {
-                        return count to zipEntry.name.removeSuffix(".class").replace('/', '.')
-                    }
+                    check(zip.getInputStream(zipEntry).use { it.readBytes() }, zipEntry.name)?.let { return count to it }
                 }
             }
         }
