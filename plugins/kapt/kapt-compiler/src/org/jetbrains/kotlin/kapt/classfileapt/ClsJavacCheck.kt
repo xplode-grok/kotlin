@@ -32,7 +32,7 @@ internal object ClsJavacCheck {
     fun needsJavacInStubTask(options: KaptOptions, logger: KaptLogger): Boolean? {
         val result = check(options)
         for (flagged in result.flagged) {
-            logger.info { "Classfile annotation processing: falling back to stubs and javac: ${flagged.describe()}" }
+            logger.info { "Classfile annotation processing: falling back to stubs and javac: $flagged" }
         }
         logger.info {
             "Classfile annotation processing: javac check took ${result.millis} ms " +
@@ -41,7 +41,7 @@ internal object ClsJavacCheck {
         val needsJavac = result.flagged.isNotEmpty()
         val stubsDir = options.stubsOutputDir
         if (stubsDir.isDirectory && stubsDir.walkTopDown().any { it.isFile } && hasJavaStubs(stubsDir) != needsJavac) {
-            val now = result.flagged.firstOrNull()?.let { "stubs and javac, ${it.describe()}" } ?: "classfiles"
+            val now = result.flagged.firstOrNull()?.let { "stubs and javac, $it" } ?: "classfiles"
             logger.error(
                 "Classfile annotation processing: the processors' need for javac changed since the last build (now: $now); " +
                         "run a clean build"
@@ -59,19 +59,14 @@ internal object ClsJavacCheck {
         val result = check(options)
         logger.info { "Classfile annotation processing: javac guard took ${result.millis} ms" }
         val flagged = result.flagged.firstOrNull() ?: return
-        val message = "Classfile annotation processing: ${flagged.describe()}, so it needs javac, " +
+        val message = "Classfile annotation processing: $flagged, so it needs javac, " +
                 "but the stub task wrote no Java stubs; run a clean build"
         logger.error(message)
         error(message)
     }
 
-    private class Result(val flagged: List<Flagged>, val millis: Long, val processors: Int, val classes: Int)
-
-    /** A processor that needs javac: the first javac class its entry references, and the class of the entry that references it. */
-    private class Flagged(val processor: String, val reference: JavacReference) {
-        fun describe(): String = "$processor references ${reference.javacClass}" +
-                if (reference.fromClass != processor) " (in ${reference.fromClass})" else ""
-    }
+    /** [flagged] describes each processor that needs javac: the first javac class its entry references, and the class that does. */
+    private class Result(val flagged: List<String>, val millis: Long, val processors: Int, val classes: Int)
 
     private class JavacReference(val javacClass: String, val fromClass: String)
 
@@ -83,7 +78,7 @@ internal object ClsJavacCheck {
         val names = options.processors.ifEmpty { serviceNames(classpath) }
         val entries = LinkedHashMap<File, JavacReference?>()
         var classes = 0
-        val flagged = ArrayList<Flagged>()
+        val flagged = ArrayList<String>()
         URLClassLoader(classpath.map { it.toURI().toURL() }.toTypedArray(), null).use { loader ->
             for (name in names) {
                 val path = name.replace('.', '/') + ".class"
@@ -93,7 +88,9 @@ internal object ClsJavacCheck {
                     classes += count
                     found
                 }
-                if (reference != null) flagged += Flagged(name, reference)
+                if (reference == null) continue
+                val inClass = if (reference.fromClass != name) " (in ${reference.fromClass})" else ""
+                flagged += "$name references ${reference.javacClass}$inClass"
             }
         }
         return Result(flagged, System.currentTimeMillis() - start, names.size, classes)

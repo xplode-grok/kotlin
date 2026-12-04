@@ -5,6 +5,7 @@
 
 package org.jetbrains.kotlin.kapt.classfileapt
 
+import org.jetbrains.kotlin.resolve.jvm.JvmPrimitiveType
 import javax.lang.model.element.AnnotationMirror
 import javax.lang.model.element.Element
 import javax.lang.model.type.*
@@ -18,7 +19,7 @@ internal abstract class ClsTypeMirror : TypeMirror {
         java.lang.reflect.Array.newInstance(annotationType, 0) as Array<A>
 }
 
-internal open class ClsDeclaredType(
+internal class ClsDeclaredType(
     val element: ClsTypeElement,
     private val arguments: List<TypeMirror>,
     private val enclosing: TypeMirror,
@@ -28,9 +29,6 @@ internal open class ClsDeclaredType(
     override fun getEnclosingType(): TypeMirror = enclosing
     override fun getTypeArguments(): List<TypeMirror> = arguments
     override fun <R, P> accept(v: TypeVisitor<R, P>, p: P): R = v.visitDeclared(this, p)
-
-    /** A generic class referenced without type arguments. */
-    val isRaw: Boolean get() = arguments.isEmpty() && element.typeParameters.isNotEmpty()
 
     override fun toString(): String = buildString {
         val outer = enclosing
@@ -69,17 +67,9 @@ internal class ClsPrimitiveType private constructor(private val kind: TypeKind) 
         private val byKind = TypeKind.values().filter { it.isPrimitive }.associateWith { ClsPrimitiveType(it) }
         fun of(kind: TypeKind): ClsPrimitiveType = byKind.getValue(kind)
 
-        fun ofDescriptor(c: Char): TypeMirror = when (c) {
-            'Z' -> of(TypeKind.BOOLEAN)
-            'B' -> of(TypeKind.BYTE)
-            'C' -> of(TypeKind.CHAR)
-            'S' -> of(TypeKind.SHORT)
-            'I' -> of(TypeKind.INT)
-            'J' -> of(TypeKind.LONG)
-            'F' -> of(TypeKind.FLOAT)
-            'D' -> of(TypeKind.DOUBLE)
-            'V' -> ClsNoType.VOID
-            else -> error("Not a primitive descriptor: $c")
+        fun ofDescriptor(c: Char): TypeMirror = if (c == 'V') ClsNoType.VOID else {
+            val type = JvmPrimitiveType.getByDesc(c.toString()) ?: error("Not a primitive descriptor: $c")
+            of(TypeKind.valueOf(type.name))
         }
     }
 }

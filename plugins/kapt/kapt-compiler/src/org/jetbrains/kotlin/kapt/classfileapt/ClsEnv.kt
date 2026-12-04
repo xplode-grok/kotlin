@@ -10,6 +10,8 @@ import org.jetbrains.kotlin.kapt.base.KaptOptions
 import org.jetbrains.kotlin.kapt.base.stubs.KotlinPosition
 import org.jetbrains.kotlin.kapt.stubs.MemberData
 import org.jetbrains.kotlin.kapt.stubs.MembersPositionComparator
+import org.jetbrains.kotlin.load.java.JvmAbi
+import org.jetbrains.kotlin.resolve.jvm.JvmPrimitiveType
 import org.jetbrains.org.objectweb.asm.ClassReader
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.Type
@@ -20,13 +22,10 @@ import java.net.URI
 import java.nio.file.FileSystem
 import java.nio.file.FileSystems
 import java.nio.file.Files
-import java.nio.file.Path
 import java.util.IdentityHashMap
 import java.util.zip.ZipFile
 import javax.lang.model.element.Element
 import javax.lang.model.element.ElementKind
-import javax.lang.model.element.TypeElement
-import javax.lang.model.type.TypeKind
 import javax.lang.model.type.TypeMirror
 
 /**
@@ -37,28 +36,13 @@ import javax.lang.model.type.TypeMirror
  * and the JDK image of [jdkHome] (the running JVM's if null), shown as javac's `ClassReader` shows them.
  */
 internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
-    private val originsDir: File = options.stubsOutputDir
-
     /** The module's classfiles, by internal name, sorted. */
     private val moduleNodes: Map<String, ClassNode> = run {
         val dir = options.incrementalDataOutputDir ?: error("Annotation processing over classfiles needs the incremental data directory")
-        val names = ArrayList<Pair<String, File>>()
-        if (dir.isDirectory) {
-            dir.walkTopDown().filter { it.isFile && it.name.endsWith(".class") }.forEach { file ->
-                val name = file.relativeTo(dir).invariantSeparatorsPath.removeSuffix(".class")
-                if (!name.startsWith("META-INF/")) names += name to file
-            }
-        }
-        names.sortBy { it.first }
-        names.associateTo(LinkedHashMap()) { [name, file] ->
-            name to ClassNode().also { ClassReader(file.readBytes()).accept(it, ClassReader.SKIP_CODE or ClassReader.SKIP_FRAMES) }
-        }
-    }
-
-    private val origins = HashMap<String, ClsClassOrigin?>()
-
-    private fun originOf(internalName: String): ClsClassOrigin? = origins.getOrPut(internalName) {
-        ClsClassOrigin.fileOf(originsDir, internalName).takeIf { it.isFile }?.let { ClsClassOrigin.read(it) }
+        dir.walkTopDown().filter { it.isFile && it.name.endsWith(".class") }
+            .associateBy { it.relativeTo(dir).invariantSeparatorsPath.removeSuffix(".class") }
+            .filterKeys { !it.startsWith("META-INF/") }.toSortedMap()
+            .mapValues { [_, file] -> ClassNode().also { ClassReader(file.readBytes()).accept(it, ClassReader.SKIP_CODE or ClassReader.SKIP_FRAMES) } }
     }
 
     private val nonExistentClass: ClassNode = ClassNode().apply {
@@ -84,9 +68,6 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
         names.mapNotNull { name -> typeElement(name)?.takeIf { it.isSource && it.innerEntry == null } }
     }
 
-    // ---------------------------------------------------------------------------------------------------------------------------------
-    // Classes
-
     fun typeElement(internalName: String): ClsTypeElement? {
         if (internalName in typeElements) return typeElements[internalName]
         val element = loadTypeElement(internalName)
@@ -96,7 +77,8 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
 
     private fun loadTypeElement(internalName: String): ClsTypeElement? {
         moduleNodes[internalName]?.let { node ->
-            val origin = originOf(internalName) ?: return null
+            val origin = ClsClassOrigin.fileOf(options.stubsOutputDir, internalName).takeIf { it.isFile }?.let { ClsClassOrigin.read(it) }
+                ?: return null
             if (!isVisibleSourceClass(node)) return null
             return ClsTypeElement(this, node, isSource = true, origin = origin, bytes = null)
         }
@@ -159,9 +141,6 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
         return names.mapNotNull { typeElement(it) }.filter { it.innerEntry == null }
     }
 
-    // ---------------------------------------------------------------------------------------------------------------------------------
-    // Types
-
     fun objectType(): ClsDeclaredType = declaredTypeOf("java/lang/Object") ?: error("No java.lang.Object")
 
     fun declaredTypeOf(internalName: String): ClsDeclaredType? = typeElement(internalName)?.let { rawType(it) }
@@ -217,9 +196,6 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
         return result!!
     }
 
-    // ---------------------------------------------------------------------------------------------------------------------------------
-    // Flags
-
     fun classFlags(element: ClsTypeElement): Int {
         val node = element.node
         val nested = element.innerEntry?.outerName != null
@@ -261,9 +237,6 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
         return flags
     }
 
-    // ---------------------------------------------------------------------------------------------------------------------------------
-    // Members
-
     fun members(element: ClsTypeElement): List<ClsElement> =
         if (element.isSource) sourceMembers(element) else libraryMembers(element)
 
@@ -298,9 +271,7 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
 
     private fun libraryMethod(owner: ClsTypeElement, method: MethodNode): ClsExecutableElement {
         var flags = method.access and METHOD_MASK
-        if (owner.node.access and Opcodes.ACC_INTERFACE != 0 && method.access and (Opcodes.ACC_ABSTRACT or Opcodes.ACC_STATIC or Opcodes.ACC_PRIVATE) == 0) {
-            flags = flags or ClsElement.DEFAULT_FLAG
-        }
+        if (isDefaultInterfaceMethod(owner.node, method.access)) flags = flags or ClsElement.DEFAULT_FLAG
         val signature = method.signature?.let { SignatureReader(it).methodSignature() }
         val descriptorParameters = Type.getArgumentTypes(method.desc)
         // javac drops the outer instance of an inner class's constructor.
@@ -316,7 +287,7 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
                     val annotations = rawAnnotations(
                         method.visibleParameterAnnotations?.getOrNull(index), method.invisibleParameterAnnotations?.getOrNull(index)
                     )
-                    ClsParameterSpec(names[index], type, 0, annotations)
+                    parameter(executable, names[index], type, annotations)
                 }
             },
             isVarargs = method.access and Opcodes.ACC_VARARGS != 0, origin = null,
@@ -329,7 +300,7 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
             val names = parameters.takeLast(count).map { it.name }
             if (names.all { it != null }) return names
         }
-        val withCode = owner.localVariablesOf(method)
+        val withCode = methodWithCode(owner, method)
         val variables = withCode?.localVariables.orEmpty().filter { it.start == withCode!!.instructions.first || isFirstLabel(withCode, it) }
         val descriptorParameters = Type.getArgumentTypes(method.desc)
         var slot = if (method.access and Opcodes.ACC_STATIC != 0) 0 else 1
@@ -362,8 +333,8 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
 
     private val methodsWithCode = IdentityHashMap<ClsTypeElement, Map<String, MethodNode>>()
 
-    fun methodWithCode(owner: ClsTypeElement, bytes: ByteArray?, method: MethodNode): MethodNode? {
-        if (bytes == null) return method
+    private fun methodWithCode(owner: ClsTypeElement, method: MethodNode): MethodNode? {
+        val bytes = owner.bytes ?: return method
         val methods = methodsWithCode.getOrPut(owner) {
             val node = ClassNode()
             ClassReader(bytes).accept(node, ClassReader.SKIP_FRAMES)
@@ -391,7 +362,6 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
             members += converted
             data[converted] = MemberData(field.name, field.desc, position(origin?.fields[field.name]?.offset))
         }
-        var implicitEnumMethods: List<ClsElement> = emptyList()
         for (method in node.methods) {
             if (isEnum && isImplicitEnumMethod(node, method)) continue
             if (isAnnotation && method.access and Opcodes.ACC_STATIC != 0) continue
@@ -399,9 +369,7 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
             members += converted
             data[converted] = MemberData(method.name, method.desc, position(origin?.methods[method.name + method.desc]?.offset))
         }
-        if (isEnum) {
-            implicitEnumMethods = node.methods.filter { isImplicitEnumMethod(node, it) }.map { implicitEnumMethod(element, it) }
-        }
+        val implicitEnumMethods = node.methods.filter { isEnum && isImplicitEnumMethod(node, it) }.map { implicitEnumMethod(element, it) }
         for (inner in node.innerClasses) {
             if (inner.outerName != node.name || inner.name == node.name) continue
             val nested = typeElement(inner.name) ?: continue
@@ -422,7 +390,7 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
         ClsExecutableElement(
             this, owner, method, Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, emptyList(), null,
             parametersProvider = { executable ->
-                Type.getArgumentTypes(method.desc).map { ClsParameterSpec("name", typeOfDescriptor(it.descriptor, executable), 0, emptyList()) }
+                Type.getArgumentTypes(method.desc).map { parameter(executable, "name", typeOfDescriptor(it.descriptor, executable), emptyList()) }
             },
             isVarargs = false, origin = null,
         )
@@ -448,9 +416,8 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
         if (isIgnored(method.invisibleAnnotations)) return null
         val declaration = owner.origin?.methods[method.name + method.desc]
         if (owner.origin != null && declaration == null) return null
-        if (owner.origin == null && method.name == "<clinit>") return null
         val isAnnotationHolderForProperty = method.access and Opcodes.ACC_SYNTHETIC != 0 && method.access and Opcodes.ACC_STATIC != 0 &&
-                method.name.endsWith(ANNOTATED_PROPERTY_METHOD_NAME_SUFFIX)
+                method.name.endsWith(JvmAbi.ANNOTATED_PROPERTY_METHOD_NAME_SUFFIX)
         if (method.access and Opcodes.ACC_SYNTHETIC != 0 && !isAnnotationHolderForProperty) return null
 
         val isOverride = declaration?.isOverride == true
@@ -488,12 +455,15 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
                         ?: typeOfDescriptor(rawTypes[index].descriptor, executable)
                     val visible = method.visibleParameterAnnotations?.getOrNull(index)
                     val invisible = method.invisibleParameterAnnotations?.getOrNull(index)
-                    ClsParameterSpec(name, type, 0, sourceAnnotations(owner, 0, visible, invisible, override = false))
+                    parameter(executable, name, type, sourceAnnotations(owner, 0, visible, invisible, override = false))
                 }
             },
             isVarargs = varargIndex != null, origin = declaration,
         )
     }
+
+    private fun parameter(executable: ClsExecutableElement, name: String, type: TypeMirror, annotations: List<ClsAnnotationMirror>) =
+        ClsVariableElement(this, executable, name, ElementKind.PARAMETER, 0, annotations, { type }, null)
 
     private fun isDefaultInterfaceMethod(containingClass: ClassNode, methodAccess: Int): Boolean =
         containingClass.access and Opcodes.ACC_INTERFACE != 0 &&
@@ -505,9 +475,6 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
     private fun isValidIdentifier(name: String): Boolean =
         name.isNotEmpty() && Character.isJavaIdentifierStart(name[0]) && name.all { Character.isJavaIdentifierPart(it) } &&
                 name !in JAVA_KEYWORDS
-
-    // ---------------------------------------------------------------------------------------------------------------------------------
-    // Annotations
 
     /** The converter's annotation rules (`convertModifiers`, `filterAndConvertAnnotation`) for a declaration of [owner]. */
     fun sourceAnnotations(
@@ -532,15 +499,10 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
         return result
     }
 
-    private fun rawAnnotations(visible: List<AnnotationNode>?, invisible: List<AnnotationNode>?): List<ClsAnnotationMirror> {
+    fun rawAnnotations(visible: List<AnnotationNode>?, invisible: List<AnnotationNode>?): List<ClsAnnotationMirror> {
         if (visible.isNullOrEmpty() && invisible.isNullOrEmpty()) return emptyList()
         return (visible.orEmpty() + invisible.orEmpty()).map { annotationMirror(it) }
     }
-
-    fun annotationsOf(
-        element: ClsTypeElement, access: Int, visible: List<AnnotationNode>?, invisible: List<AnnotationNode>?, override: Boolean,
-    ): List<ClsAnnotationMirror> =
-        if (element.isSource) sourceAnnotations(element, access, visible, invisible, override) else rawAnnotations(visible, invisible)
 
     fun annotationMirror(node: AnnotationNode): ClsAnnotationMirror {
         val type = typeOfDescriptor(node.desc, null)
@@ -553,7 +515,7 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
                 ?: continue
             values[method] = annotationValue(pairs[2 * i + 1], method.returnType)
         }
-        return ClsAnnotationMirror(this, type, values)
+        return ClsAnnotationMirror(type, values)
     }
 
     fun annotationValue(value: Any, expected: TypeMirror?): ClsAnnotationValue = ClsAnnotationValue(
@@ -573,7 +535,8 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
             is LongArray -> value.map { ClsAnnotationValue(it) }
             is FloatArray -> value.map { ClsAnnotationValue(it) }
             is DoubleArray -> value.map { ClsAnnotationValue(it) }
-            else -> if (expected != null && expected.kind.isPrimitive) coerceToKind(value, expected.kind) else value
+            else -> if (expected == null || !expected.kind.isPrimitive) value
+                else coerceConstant(value, JvmPrimitiveType.valueOf(expected.kind.name).desc) ?: value
         }
     )
 
@@ -584,9 +547,6 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
                                   Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL, emptyList(),
                                   { typeOfDescriptor(descriptor, null) }, null)
     }
-
-    // ---------------------------------------------------------------------------------------------------------------------------------
-    // Documentation
 
     fun docComment(element: Element): String? = when (element) {
         is ClsTypeElement -> element.origin?.kdoc
@@ -604,9 +564,6 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
 
     companion object {
         const val NON_EXISTENT_CLASS = "error/NonExistentClass"
-
-        /** `JvmAbi.ANNOTATED_PROPERTY_METHOD_NAME_SUFFIX`. */
-        private const val ANNOTATED_PROPERTY_METHOD_NAME_SUFFIX = "\$annotations"
 
         private const val VISIBILITY_MASK = Opcodes.ACC_PUBLIC or Opcodes.ACC_PRIVATE or Opcodes.ACC_PROTECTED
         private const val CLASS_MASK = VISIBILITY_MASK or Opcodes.ACC_FINAL or Opcodes.ACC_ABSTRACT or Opcodes.ACC_STATIC
@@ -640,18 +597,6 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
             "Ljava/lang/String;" -> value as? String
             else -> null
         }
-
-        fun coerceToKind(value: Any, kind: TypeKind): Any = when (kind) {
-            TypeKind.BOOLEAN -> coerceConstant(value, "Z")
-            TypeKind.BYTE -> coerceConstant(value, "B")
-            TypeKind.SHORT -> coerceConstant(value, "S")
-            TypeKind.CHAR -> coerceConstant(value, "C")
-            TypeKind.INT -> coerceConstant(value, "I")
-            TypeKind.LONG -> coerceConstant(value, "J")
-            TypeKind.FLOAT -> coerceConstant(value, "F")
-            TypeKind.DOUBLE -> coerceConstant(value, "D")
-            else -> value
-        } ?: value
     }
 }
 
@@ -724,13 +669,9 @@ private class JdkImage(private val fileSystem: FileSystem, private val ownsFileS
         result
     }
 
-    private fun pathOf(internalName: String): Path? {
-        val module = moduleByPackage[internalName.substringBeforeLast('/', "")] ?: return null
-        return fileSystem.getPath("/modules/$module/$internalName.class")
-    }
-
     fun read(internalName: String): ByteArray? {
-        val path = pathOf(internalName) ?: return null
+        val module = moduleByPackage[internalName.substringBeforeLast('/', "")] ?: return null
+        val path = fileSystem.getPath("/modules/$module/$internalName.class")
         return if (Files.isRegularFile(path)) Files.readAllBytes(path) else null
     }
 

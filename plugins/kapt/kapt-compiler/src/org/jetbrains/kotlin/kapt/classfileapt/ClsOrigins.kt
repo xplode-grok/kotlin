@@ -66,7 +66,6 @@ internal class ClsClassOrigin(
     }
 
     companion object {
-        const val EXTENSION = ".kapt_origin"
         private const val VERSION = 1
 
         const val NO_OFFSET = Int.MIN_VALUE
@@ -102,8 +101,7 @@ internal class ClsClassOrigin(
             ClsClassOrigin(isInner, parentKind, stripMetadata, hasPosition, kdoc, nested, fields, methods)
         }
 
-        /** The origin file of the class [internalName] under [dir]. */
-        fun fileOf(dir: File, internalName: String): File = File(dir, internalName + EXTENSION)
+        fun fileOf(dir: File, internalName: String): File = File(dir, "$internalName.kapt_origin")
     }
 }
 

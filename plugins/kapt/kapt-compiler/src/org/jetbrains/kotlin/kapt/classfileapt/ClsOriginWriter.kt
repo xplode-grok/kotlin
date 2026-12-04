@@ -71,18 +71,10 @@ internal class ClsOriginWriter(private val kaptContext: KaptContextForStubGenera
             .distinct().sorted().withIndex().associate { it.value to it.index }
         fun rankOf(offset: Int?): Int = offset?.let { ranks[it] } ?: ClsClassOrigin.NO_OFFSET
 
-        val nested = LinkedHashMap<String, Int>()
-        for (nestedNode in nestedNodes) {
-            nested[nestedNode.name] = rankOf(nestedOffsets[nestedNode.name])
-        }
-
-        val fields = LinkedHashMap<String, ClsFieldOrigin>()
-        for (field in node.fields) {
+        val fields = node.fields.associate { field ->
             val origin = kaptContext.origins[field]?.declaration
-            fields[field.name] = ClsFieldOrigin(
-                rankOf(fieldOffsets[field.name]),
-                origin?.let { firInitializers.docComment(it) },
-                firInitializers.stubConstant(field, origin),
+            field.name to ClsFieldOrigin(
+                rankOf(fieldOffsets[field.name]), origin?.let { firInitializers.docComment(it) }, firInitializers.stubConstant(field, origin),
             )
         }
 
@@ -108,16 +100,13 @@ internal class ClsOriginWriter(private val kaptContext: KaptContextForStubGenera
             stripMetadata = kaptContext.options[KaptFlag.STRIP_METADATA],
             hasPosition = classPosition != null,
             kdoc = firInitializers.docComment(irClass),
-            nestedOffsets = nested,
+            nestedOffsets = nestedOffsets.mapValues { rankOf(it.value) },
             fields = fields,
             methods = methods,
         )
     }
 
-    private val registered = HashSet<String>()
-
     private fun registerPositions(node: ClassNode) {
-        if (!registered.add(node.name)) return
         lineMappings.registerClass(node)
         node.fields.forEach { lineMappings.registerField(node, it) }
         node.methods.forEach { lineMappings.registerMethod(node, it) }

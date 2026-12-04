@@ -186,11 +186,8 @@ open class FirKaptAnalysisHandlerExtension(
     private fun runClassfileAnnotationProcessing(configuration: CompilerConfiguration, processors: LoadedProcessors): Boolean {
         try {
             ClsKapt.process(options, logger, processors.processors, configuration.get(JVMConfigurationKeys.JDK_HOME))
-        } catch (error: KaptBaseError) {
-            error.cause?.let { logger.exception(it) }
-            return false
         } catch (thr: Throwable) {
-            logger.exception(thr)
+            (if (thr is KaptBaseError) thr.cause else thr)?.let { logger.exception(it) }
             return false
         }
         runMemoryLeakDetection(options, processors, logger)

@@ -9,7 +9,6 @@ import org.jetbrains.kotlin.kapt.base.KaptOptions
 import org.jetbrains.kotlin.kapt.base.util.KaptLogger
 import org.jetbrains.kotlin.kapt.base.util.info
 import java.io.*
-import java.net.URI
 import java.util.Locale
 import javax.annotation.processing.*
 import javax.lang.model.SourceVersion
@@ -32,7 +31,7 @@ internal class ClsRunner(
     private val options: KaptOptions,
     private val logger: KaptLogger,
     private val env: ClsEnv,
-) : Closeable {
+) {
     private val types = ClsTypes(env)
     private val elements = ClsElementUtils(env, types)
     private val aptMessager = ClsMessager(logger)
@@ -50,8 +49,8 @@ internal class ClsRunner(
         var roots: Set<Element> = env.sourceRoots.toSet()
         var round = 1
         while (true) {
-            val roundEnv = ClsRoundEnvironment(env, elements, roots, processingOver = false, isErrorRaised = { aptMessager.errorRaised })
-            val present = roundEnv.presentAnnotations()
+            val roundEnv = ClsRoundEnvironment(elements, roots, processingOver = false, isErrorRaised = { aptMessager.errorRaised })
+            val present = roundEnv.index.keys
             val unclaimed = present.toMutableSet()
             for (processor in processors) {
                 val patterns = supported.getValue(processor)
@@ -70,7 +69,7 @@ internal class ClsRunner(
             if (round > MAX_ROUNDS) break
         }
 
-        val lastRound = ClsRoundEnvironment(env, elements, emptySet(), processingOver = true, isErrorRaised = { aptMessager.errorRaised })
+        val lastRound = ClsRoundEnvironment(elements, emptySet(), processingOver = true, isErrorRaised = { aptMessager.errorRaised })
         for (processor in called) processor.process(emptySet(), lastRound)
         aptFiler.takeGeneratedSources()
         return !aptMessager.errorRaised
@@ -84,8 +83,6 @@ internal class ClsRunner(
         }
         else -> { name -> name == supported }
     }
-
-    override fun close() {}
 
     private companion object {
         const val MAX_ROUNDS = 100
@@ -119,14 +116,13 @@ internal class ClsProcessingEnvironment(
 }
 
 internal class ClsRoundEnvironment(
-    private val env: ClsEnv,
     private val elements: ClsElementUtils,
     private val roots: Set<Element>,
     private val processingOver: Boolean,
     private val isErrorRaised: () -> Boolean,
 ) : RoundEnvironment {
     /** Annotation type to the root elements, and the elements inside them, that it annotates. */
-    private val index: Map<TypeElement, Set<Element>> by lazy {
+    val index: Map<TypeElement, Set<Element>> by lazy {
         val result = LinkedHashMap<TypeElement, MutableSet<Element>>()
         fun add(element: Element) {
             for (mirror in element.annotationMirrors) {
@@ -167,8 +163,6 @@ internal class ClsRoundEnvironment(
         }
     }
 
-    fun presentAnnotations(): Set<TypeElement> = index.keys
-
     override fun processingOver(): Boolean = processingOver
     override fun errorRaised(): Boolean = isErrorRaised()
     override fun getRootElements(): Set<Element> = roots
@@ -208,20 +202,14 @@ internal class ClsFiler(private val options: KaptOptions) : Filer {
 
     fun takeGeneratedSources(): List<File> = generatedSources.toList().also { generatedSources.clear() }
 
-    override fun createSourceFile(name: CharSequence, vararg originatingElements: Element?): JavaFileObject {
-        val typeName = name.toString().substringAfter('/')
-        val file = File(options.sourcesOutputDir, typeName.replace('.', '/') + ".java")
-        register(file)
-        generatedSources += file
-        return ClsFileObject(file, JavaFileObject.Kind.SOURCE)
-    }
+    override fun createSourceFile(name: CharSequence, vararg originatingElements: Element?): JavaFileObject =
+        ClsFileObject(typeFile(options.sourcesOutputDir, name, ".java").also { generatedSources += it }, JavaFileObject.Kind.SOURCE)
 
-    override fun createClassFile(name: CharSequence, vararg originatingElements: Element?): JavaFileObject {
-        val typeName = name.toString().substringAfter('/')
-        val file = File(options.classesOutputDir, typeName.replace('.', '/') + ".class")
-        register(file)
-        return ClsFileObject(file, JavaFileObject.Kind.CLASS)
-    }
+    override fun createClassFile(name: CharSequence, vararg originatingElements: Element?): JavaFileObject =
+        ClsFileObject(typeFile(options.classesOutputDir, name, ".class"), JavaFileObject.Kind.CLASS)
+
+    private fun typeFile(root: File, name: CharSequence, extension: String): File =
+        File(root, name.toString().substringAfter('/').replace('.', '/') + extension).also(::register)
 
     override fun createResource(
         location: JavaFileManager.Location, moduleAndPkg: CharSequence, relativeName: CharSequence, vararg originatingElements: Element?,
@@ -254,7 +242,6 @@ internal class ClsFiler(private val options: KaptOptions) : Filer {
 }
 
 private class ClsFileObject(private val file: File, kind: JavaFileObject.Kind) : SimpleJavaFileObject(file.toURI(), kind) {
-    override fun toUri(): URI = file.toURI()
     override fun getName(): String = file.path
 
     override fun openOutputStream(): OutputStream {

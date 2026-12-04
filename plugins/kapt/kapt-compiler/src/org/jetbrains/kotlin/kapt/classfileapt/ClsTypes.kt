@@ -5,6 +5,7 @@
 
 package org.jetbrains.kotlin.kapt.classfileapt
 
+import org.jetbrains.kotlin.resolve.jvm.JvmPrimitiveType
 import javax.lang.model.element.Element
 import javax.lang.model.element.ElementKind
 import javax.lang.model.element.ExecutableElement
@@ -101,9 +102,7 @@ internal class ClsTypes(private val env: ClsEnv) : Types {
         val order = listOf(TypeKind.BYTE, TypeKind.SHORT, TypeKind.INT, TypeKind.LONG, TypeKind.FLOAT, TypeKind.DOUBLE)
         if (from == TypeKind.CHAR) return to == TypeKind.INT || to == TypeKind.LONG || to == TypeKind.FLOAT || to == TypeKind.DOUBLE
         val i = order.indexOf(from)
-        val j = order.indexOf(to)
-        if (i < 0 || j < 0) return false
-        return i < j && !(from == TypeKind.BYTE && to == TypeKind.CHAR)
+        return i >= 0 && i < order.indexOf(to)
     }
 
     /** Whether type argument [t] contains [s] (JLS 4.5.1). */
@@ -138,7 +137,7 @@ internal class ClsTypes(private val env: ClsEnv) : Types {
         // Unchecked conversion: a raw type to a parameterization of it.
         if (t1 is ClsDeclaredType && t2 is ClsDeclaredType) {
             val sup = asSuper(t1, t2.element) ?: return false
-            return sup.isRaw
+            return sup.typeArguments.isEmpty() && sup.element.typeParameters.isNotEmpty()
         }
         return false
     }
@@ -178,7 +177,7 @@ internal class ClsTypes(private val env: ClsEnv) : Types {
         val superclass = element.superclass
         if (superclass is ClsDeclaredType || superclass is ClsErrorType) {
             result += superclass
-        } else if (element.kind.isInterface) {
+        } else if (element.kind == ElementKind.INTERFACE || element.kind == ElementKind.ANNOTATION_TYPE) {
             result += env.objectType()
         }
         result += element.interfaces
@@ -189,22 +188,11 @@ internal class ClsTypes(private val env: ClsEnv) : Types {
     }
 
     /** The supertype of [t] whose class is [target], seen with [t]'s type arguments. */
-    fun asSuper(t: TypeMirror, target: TypeElement): ClsDeclaredType? {
-        when (t) {
-            is ClsDeclaredType -> {
-                if (t.element === target) return t
-                for (supertype in supertypesOf(t)) {
-                    asSuper(supertype, target)?.let { return it }
-                }
-                return null
-            }
-            is ClsTypeVariable -> return asSuper(t.upperBound, target)
-            is ClsIntersectionType -> {
-                for (bound in t.bounds) asSuper(bound, target)?.let { return it }
-                return null
-            }
-            else -> return null
-        }
+    fun asSuper(t: TypeMirror, target: TypeElement): ClsDeclaredType? = when (t) {
+        is ClsDeclaredType -> if (t.element === target) t else supertypesOf(t).firstNotNullOfOrNull { asSuper(it, target) }
+        is ClsTypeVariable -> asSuper(t.upperBound, target)
+        is ClsIntersectionType -> t.bounds.firstNotNullOfOrNull { asSuper(it, target) }
+        else -> null
     }
 
     fun substitute(t: TypeMirror, substitution: Map<out Element, TypeMirror>): TypeMirror {
@@ -245,34 +233,15 @@ internal class ClsTypes(private val env: ClsEnv) : Types {
     }
 
     override fun boxedClass(p: PrimitiveType): TypeElement {
-        val name = when (p.kind) {
-            TypeKind.BOOLEAN -> "java/lang/Boolean"
-            TypeKind.BYTE -> "java/lang/Byte"
-            TypeKind.SHORT -> "java/lang/Short"
-            TypeKind.INT -> "java/lang/Integer"
-            TypeKind.LONG -> "java/lang/Long"
-            TypeKind.CHAR -> "java/lang/Character"
-            TypeKind.FLOAT -> "java/lang/Float"
-            TypeKind.DOUBLE -> "java/lang/Double"
-            else -> throw IllegalArgumentException("Not a primitive type: $p")
-        }
+        val name = JvmPrimitiveType.entries.firstOrNull { it.name == p.kind.name }?.wrapperFqName?.asString()?.replace('.', '/')
+            ?: throw IllegalArgumentException("Not a primitive type: $p")
         return env.typeElement(name) ?: error("No $name")
     }
 
     private fun unboxedOrNull(t: TypeMirror): PrimitiveType? {
-        val element = (t as? ClsDeclaredType)?.element ?: return null
-        val kind = when (element.qualifiedName.toString()) {
-            "java.lang.Boolean" -> TypeKind.BOOLEAN
-            "java.lang.Byte" -> TypeKind.BYTE
-            "java.lang.Short" -> TypeKind.SHORT
-            "java.lang.Integer" -> TypeKind.INT
-            "java.lang.Long" -> TypeKind.LONG
-            "java.lang.Character" -> TypeKind.CHAR
-            "java.lang.Float" -> TypeKind.FLOAT
-            "java.lang.Double" -> TypeKind.DOUBLE
-            else -> return null
-        }
-        return ClsPrimitiveType.of(kind)
+        val name = (t as? ClsDeclaredType)?.element?.qualifiedName?.toString() ?: return null
+        val type = JvmPrimitiveType.entries.firstOrNull { it.wrapperFqName.asString() == name } ?: return null
+        return ClsPrimitiveType.of(TypeKind.valueOf(type.name))
     }
 
     override fun unboxedType(t: TypeMirror): PrimitiveType =
@@ -335,6 +304,4 @@ internal class ClsTypes(private val env: ClsEnv) : Types {
         if (sup.typeArguments.isEmpty()) return erasure(type)
         return substitute(type, owner.typeParameters.zip(sup.typeArguments).toMap())
     }
-
-    private val ElementKind.isInterface: Boolean get() = this == ElementKind.INTERFACE || this == ElementKind.ANNOTATION_TYPE
 }

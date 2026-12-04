@@ -14,7 +14,6 @@ import javax.lang.model.type.MirroredTypesException
 import javax.lang.model.type.TypeMirror
 
 internal class ClsAnnotationMirror(
-    private val env: ClsEnv,
     private val type: TypeMirror,
     private val values: Map<ClsExecutableElement, ClsAnnotationValue>,
 ) : AnnotationMirror {
@@ -36,16 +35,8 @@ internal class ClsAnnotationMirror(
     /** javac's `Attribute.Compound.toString`. */
     override fun toString(): String = buildString {
         append('@').append(type.toString())
-        if (values.isNotEmpty()) {
-            append('(')
-            var first = true
-            for ([method, value] in values) {
-                if (!first) append(", ")
-                first = false
-                if (values.size > 1 || !method.simpleName.contentEquals("value")) append(method.simpleName.toString()).append('=')
-                append(value.toString())
-            }
-            append(')')
+        if (values.isNotEmpty()) values.entries.joinTo(this, ", ", "(", ")") { [method, value] ->
+            if (values.size > 1 || !method.simpleName.contentEquals("value")) "${method.simpleName}=$value" else value.toString()
         }
     }
 }
@@ -117,7 +108,7 @@ internal class ClsAnnotationValue(private val value: Any) : AnnotationValue {
 
 /** An annotation instance over a mirror, as javac's `AnnotationProxyMaker` makes it. */
 @Suppress("UNCHECKED_CAST")
-internal fun <A : Annotation> createAnnotationProxy(env: ClsEnv, mirror: ClsAnnotationMirror, annotationClass: Class<A>): A {
+internal fun <A : Annotation> createAnnotationProxy(mirror: ClsAnnotationMirror, annotationClass: Class<A>): A {
     val values = mirror.valuesWithDefaults().entries.associate { [method, value] -> method.simpleName.toString() to value }
     val handler = InvocationHandler { proxy, method, args ->
         when (method.name) {
@@ -127,7 +118,7 @@ internal fun <A : Annotation> createAnnotationProxy(env: ClsEnv, mirror: ClsAnno
             "equals" -> if (method.parameterCount == 1) return@InvocationHandler proxy === args[0]
         }
         val value = values[method.name] ?: throw IncompleteAnnotationException(annotationClass, method.name)
-        convert(env, value.value, method.returnType)
+        convert(value.value, method.returnType)
     }
     return Proxy.newProxyInstance(annotationClass.classLoader, arrayOf(annotationClass), handler) as A
 }
@@ -136,7 +127,7 @@ private class IncompleteAnnotationException(type: Class<*>, name: String) :
     RuntimeException("${type.name} is missing a value for $name")
 
 @Suppress("UNCHECKED_CAST")
-private fun convert(env: ClsEnv, value: Any, type: Class<*>): Any? {
+private fun convert(value: Any, type: Class<*>): Any? {
     if (type.isArray) {
         val list = value as? List<*> ?: listOf(ClsAnnotationValue(value))
         val component = type.componentType
@@ -144,7 +135,7 @@ private fun convert(env: ClsEnv, value: Any, type: Class<*>): Any? {
             throw MirroredTypesException(list.map { (it as AnnotationValue).value as TypeMirror })
         }
         val array = java.lang.reflect.Array.newInstance(component, list.size)
-        list.forEachIndexed { index, element -> java.lang.reflect.Array.set(array, index, convert(env, (element as AnnotationValue).value, component)) }
+        list.forEachIndexed { index, element -> java.lang.reflect.Array.set(array, index, convert((element as AnnotationValue).value, component)) }
         return array
     }
     return when {
@@ -154,7 +145,7 @@ private fun convert(env: ClsEnv, value: Any, type: Class<*>): Any? {
             java.lang.Enum.valueOf(type as Class<out Enum<*>>, name)
         }
         type.isAnnotation -> {
-            createAnnotationProxy(env, value as ClsAnnotationMirror, type as Class<Annotation>)
+            createAnnotationProxy(value as ClsAnnotationMirror, type as Class<Annotation>)
         }
         else -> value
     }

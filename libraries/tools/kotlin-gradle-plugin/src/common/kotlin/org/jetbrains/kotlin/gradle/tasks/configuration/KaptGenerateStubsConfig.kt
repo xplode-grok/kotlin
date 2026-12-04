@@ -51,17 +51,15 @@ internal class KaptGenerateStubsConfig : BaseKotlinCompileConfig<KaptGenerateStu
     }
 
     private fun configureFromExtension(kaptExtension: KaptExtensionConfig) {
-        // With kapt.classfile.apt, the task checks whether a processor needs javac and then writes Java stubs instead of origin files:
-        // the processor classpath is an input.
-        if (KaptProperties.isClassfileApt(project).get()) {
-            configureTask { task ->
+        configureTask { task ->
+            task.verbose.set(KaptTask.queryKaptVerboseProperty(project))
+            // With kapt.classfile.apt, the task checks whether a processor needs javac and then writes Java stubs instead of origin
+            // files: the processor classpath is an input.
+            if (KaptProperties.isClassfileApt(project).get()) {
                 task.inputs.files(task.kaptClasspath)
                     .withPropertyName("classfileAptProcessorClasspath")
                     .withNormalizer(ClasspathNormalizer::class.java)
             }
-        }
-        configureTask { task ->
-            task.verbose.set(KaptTask.queryKaptVerboseProperty(project))
             if (kaptExtension is KaptExtension) {
                 task.pluginOptions.add(buildOptions(kaptExtension, task))
             }

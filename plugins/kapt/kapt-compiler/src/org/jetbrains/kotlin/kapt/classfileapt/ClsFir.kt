@@ -13,11 +13,9 @@ import org.jetbrains.kotlin.fir.expressions.FirCollectionLiteral
 import org.jetbrains.kotlin.fir.expressions.FirExpression
 import org.jetbrains.kotlin.fir.expressions.FirFunctionCall
 import org.jetbrains.kotlin.fir.expressions.FirLiteralExpression
-import org.jetbrains.kotlin.fir.expressions.FirPropertyAccessExpression
 import org.jetbrains.kotlin.fir.expressions.arguments
 import org.jetbrains.kotlin.fir.expressions.toReference
 import org.jetbrains.kotlin.fir.references.impl.FirPropertyFromParameterResolvedNamedReference
-import org.jetbrains.kotlin.fir.references.toResolvedEnumEntrySymbol
 import org.jetbrains.kotlin.fir.symbols.SymbolInternals
 import org.jetbrains.kotlin.fir.syntax.syntaxComponent
 import org.jetbrains.kotlin.fir.resolve.transformers.body.resolve.FirArrayOfCallTransformer
@@ -53,7 +51,7 @@ internal class ClsFirInitializers(private val kaptContext: KaptContextForStubGen
     @OptIn(SymbolInternals::class)
     fun stubConstant(field: FieldNode, origin: IrDeclaration?): Any? {
         if (field.access and Opcodes.ACC_FINAL == 0) return null
-        if (!isConstantType(field.desc)) return null
+        if (field.desc.length != 1 && field.desc != "Ljava/lang/String;") return null
         field.value?.let { return ClsEnv.coerceConstant(it, field.desc) }
 
         val irField = origin as? IrField
@@ -74,18 +72,9 @@ internal class ClsFirInitializers(private val kaptContext: KaptContextForStubGen
             }
         }
 
-        return when (field.desc) {
-            "B", "S", "I" -> ClsEnv.coerceConstant(0, field.desc)
-            "Z" -> false
-            "C" -> '\u0000'
-            "J" -> 0L
-            "F" -> 0.0f
-            "D" -> 0.0
-            else -> null
-        }
+        // The default value of the type; none for `String`.
+        return ClsEnv.coerceConstant(0, field.desc)
     }
-
-    private fun isConstantType(descriptor: String): Boolean = descriptor.length == 1 || descriptor == "Ljava/lang/String;"
 
     private fun IrDeclaration.isInsideCompanionObject(): Boolean {
         val parent = parent
@@ -120,7 +109,6 @@ internal class ClsFirInitializers(private val kaptContext: KaptContextForStubGen
                     else -> constValue
                 }
             }
-            is FirPropertyAccessExpression -> result.calleeReference.toResolvedEnumEntrySymbol()?.let { null }
             is FirCollectionLiteral -> result.argumentList.arguments.map(::evaluateFirExpression)
             else -> null
         }

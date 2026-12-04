@@ -12,9 +12,7 @@ internal sealed class Sig {
     class TypeVar(val name: String) : Sig()
 
     /** `Lpkg/Outer<TT;>.Inner<TU;>;`: one segment per class, each with the internal name of that class. */
-    class ClassRef(val segments: List<Segment>) : Sig() {
-        val internalName: String get() = segments.last().internalName
-    }
+    class ClassRef(val segments: List<Segment>) : Sig()
 
     class Segment(val internalName: String, val arguments: List<Argument>)
 }
@@ -25,7 +23,7 @@ internal sealed class Argument {
     class Exact(val type: Sig) : Argument()
 }
 
-internal class SigTypeParameter(val name: String, val bounds: List<Sig>, val hasClassBound: Boolean)
+internal class SigTypeParameter(val name: String, val bounds: List<Sig>)
 
 internal class ClassSignature(val typeParameters: List<SigTypeParameter>, val superclass: Sig?, val interfaces: List<Sig>)
 
@@ -68,8 +66,6 @@ internal class SignatureReader(private val text: String) {
         return MethodSignature(typeParameters, parameters, returnType, exceptions)
     }
 
-    fun fieldSignature(): Sig = type()
-
     private fun typeParameters(): List<SigTypeParameter> {
         if (pos >= text.length || peek() != '<') return emptyList()
         next()
@@ -80,13 +76,12 @@ internal class SignatureReader(private val text: String) {
             val bounds = ArrayList<Sig>()
             expect(':')
             // The class bound may be empty: `T::Ljava/lang/Comparable;`.
-            val hasClassBound = peek() != ':'
-            if (hasClassBound) bounds += type()
+            if (peek() != ':') bounds += type()
             while (peek() == ':') {
                 next()
                 bounds += type()
             }
-            result += SigTypeParameter(name, bounds, hasClassBound)
+            result += SigTypeParameter(name, bounds)
         }
         next()
         return result

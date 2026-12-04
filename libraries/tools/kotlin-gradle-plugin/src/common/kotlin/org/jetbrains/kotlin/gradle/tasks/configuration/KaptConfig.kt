@@ -237,7 +237,6 @@ internal class KaptWithoutKotlincConfig : KaptConfig<KaptWithoutKotlincTask> {
                 }
             configureTask { task ->
                 val classes = kaptGenerateStubsTask.flatMap { it.destinationDirectory }
-                task.classfileApt.set(true)
                 task.classfileAptClasses.set(classes)
                 task.classfileAptCompilerClasspath.from(compilerClasspath)
                 task.inputs.property("kapt.classfile.apt", true)
@@ -275,5 +274,4 @@ internal class KaptWithoutKotlincConfig : KaptConfig<KaptWithoutKotlincTask> {
     }
 }
 
-/** With `kapt.classfile.apt`: the compiler, whose ASM the kapt task's model reads classfiles with. */
 private const val CLASSFILE_APT_COMPILER_CONFIGURATION_NAME = "kotlinKaptClassfileAptCompiler"

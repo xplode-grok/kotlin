@@ -11,17 +11,14 @@ import org.jetbrains.org.objectweb.asm.tree.FieldNode
 import org.jetbrains.org.objectweb.asm.tree.InnerClassNode
 import org.jetbrains.org.objectweb.asm.tree.MethodNode
 import javax.lang.model.element.*
-import javax.lang.model.type.TypeKind
 import javax.lang.model.type.TypeMirror
 
-internal class ClsName(private val value: String) : Name {
+internal data class ClsName(private val value: String) : Name {
     override fun contentEquals(cs: CharSequence?): Boolean = value == cs?.toString()
     override val length: Int get() = value.length
     override fun get(index: Int): Char = value[index]
     override fun subSequence(startIndex: Int, endIndex: Int): CharSequence = value.subSequence(startIndex, endIndex)
     override fun toString(): String = value
-    override fun equals(other: Any?): Boolean = other is ClsName && other.value == value
-    override fun hashCode(): Int = value.hashCode()
 }
 
 internal abstract class ClsElement(val env: ClsEnv) : Element {
@@ -35,7 +32,7 @@ internal abstract class ClsElement(val env: ClsEnv) : Element {
     override fun <A : Annotation> getAnnotation(annotationType: Class<A>): A? {
         val mirror = annotations.firstOrNull { it.annotationType.asElement().qualifiedNameString == annotationType.name.replace('$', '.') }
             ?: return null
-        return createAnnotationProxy(env, mirror, annotationType)
+        return createAnnotationProxy(mirror, annotationType)
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -54,31 +51,26 @@ internal abstract class ClsElement(val env: ClsEnv) : Element {
         return array
     }
 
-    override fun getModifiers(): Set<Modifier> = modifiersOf(flags)
-
-    override fun hashCode(): Int = System.identityHashCode(this)
-    override fun equals(other: Any?): Boolean = this === other
+    override fun getModifiers(): Set<Modifier> {
+        val result = java.util.EnumSet.noneOf(Modifier::class.java)
+        if (flags and Opcodes.ACC_PUBLIC != 0) result += Modifier.PUBLIC
+        if (flags and Opcodes.ACC_PROTECTED != 0) result += Modifier.PROTECTED
+        if (flags and Opcodes.ACC_PRIVATE != 0) result += Modifier.PRIVATE
+        if (flags and Opcodes.ACC_ABSTRACT != 0) result += Modifier.ABSTRACT
+        if (flags and DEFAULT_FLAG != 0) result += Modifier.DEFAULT
+        if (flags and Opcodes.ACC_STATIC != 0) result += Modifier.STATIC
+        if (flags and Opcodes.ACC_FINAL != 0) result += Modifier.FINAL
+        if (flags and Opcodes.ACC_TRANSIENT != 0) result += Modifier.TRANSIENT
+        if (flags and Opcodes.ACC_VOLATILE != 0) result += Modifier.VOLATILE
+        if (flags and Opcodes.ACC_SYNCHRONIZED != 0) result += Modifier.SYNCHRONIZED
+        if (flags and Opcodes.ACC_NATIVE != 0) result += Modifier.NATIVE
+        if (flags and Opcodes.ACC_STRICT != 0) result += Modifier.STRICTFP
+        return result
+    }
 
     companion object {
         /** javac's `DEFAULT` flag, kept above the JVM access flags. */
         const val DEFAULT_FLAG = 1 shl 20
-
-        fun modifiersOf(flags: Int): Set<Modifier> {
-            val result = java.util.EnumSet.noneOf(Modifier::class.java)
-            if (flags and Opcodes.ACC_PUBLIC != 0) result += Modifier.PUBLIC
-            if (flags and Opcodes.ACC_PROTECTED != 0) result += Modifier.PROTECTED
-            if (flags and Opcodes.ACC_PRIVATE != 0) result += Modifier.PRIVATE
-            if (flags and Opcodes.ACC_ABSTRACT != 0) result += Modifier.ABSTRACT
-            if (flags and DEFAULT_FLAG != 0) result += Modifier.DEFAULT
-            if (flags and Opcodes.ACC_STATIC != 0) result += Modifier.STATIC
-            if (flags and Opcodes.ACC_FINAL != 0) result += Modifier.FINAL
-            if (flags and Opcodes.ACC_TRANSIENT != 0) result += Modifier.TRANSIENT
-            if (flags and Opcodes.ACC_VOLATILE != 0) result += Modifier.VOLATILE
-            if (flags and Opcodes.ACC_SYNCHRONIZED != 0) result += Modifier.SYNCHRONIZED
-            if (flags and Opcodes.ACC_NATIVE != 0) result += Modifier.NATIVE
-            if (flags and Opcodes.ACC_STRICT != 0) result += Modifier.STRICTFP
-            return result
-        }
     }
 }
 
@@ -108,7 +100,7 @@ internal class ClsTypeElement(
     val node: ClassNode,
     val isSource: Boolean,
     val origin: ClsClassOrigin?,
-    private val bytes: ByteArray?,
+    val bytes: ByteArray?,
 ) : ClsElement(env), TypeElement {
     /** This class's own entry in its InnerClasses attribute, if it is not top-level. */
     val innerEntry: InnerClassNode? = node.innerClasses.firstOrNull { it.name == node.name }
@@ -141,7 +133,8 @@ internal class ClsTypeElement(
     override val flags: Int by lazy { env.classFlags(this) }
 
     override val annotations: List<ClsAnnotationMirror> by lazy {
-        env.annotationsOf(this, node.access, node.visibleAnnotations, node.invisibleAnnotations, override = false)
+        if (isSource) env.sourceAnnotations(this, node.access, node.visibleAnnotations, node.invisibleAnnotations, override = false)
+        else env.rawAnnotations(node.visibleAnnotations, node.invisibleAnnotations)
     }
 
     private val signature: ClassSignature? by lazy { node.signature?.let { SignatureReader(it).classSignature() } }
@@ -170,8 +163,6 @@ internal class ClsTypeElement(
         val outer = if (isInner) enclosingClass?.asType() ?: ClsNoType.NONE else ClsNoType.NONE
         ClsDeclaredType(this, typeParams.map { it.asType() }, outer)
     }
-
-    fun localVariablesOf(method: MethodNode): MethodNode? = env.methodWithCode(this, bytes, method)
 
     override fun asType(): ClsDeclaredType = type
 
@@ -229,14 +220,6 @@ internal class ClsTypeParameterElement(
     override fun toString(): String = parameter.name
 }
 
-/** What a method, a constructor or a parameter of the model shows; computed by [ClsEnv]. */
-internal class ClsParameterSpec(
-    val name: String,
-    val type: TypeMirror,
-    val flags: Int,
-    val annotations: List<ClsAnnotationMirror>,
-)
-
 internal class ClsExecutableElement(
     env: ClsEnv,
     val owner: ClsTypeElement,
@@ -244,7 +227,7 @@ internal class ClsExecutableElement(
     override val flags: Int,
     override val annotations: List<ClsAnnotationMirror>,
     private val signature: MethodSignature?,
-    private val parametersProvider: (ClsExecutableElement) -> List<ClsParameterSpec>,
+    private val parametersProvider: (ClsExecutableElement) -> List<ClsVariableElement>,
     private val isVarargs: Boolean,
     val origin: ClsMethodOrigin?,
 ) : ClsElement(env), ExecutableElement {
@@ -252,11 +235,7 @@ internal class ClsExecutableElement(
         signature?.typeParameters.orEmpty().map { ClsTypeParameterElement(env, this, it) }
     }
 
-    private val params: List<ClsVariableElement> by lazy {
-        parametersProvider(this).map { spec ->
-            ClsVariableElement(env, this, spec.name, ElementKind.PARAMETER, spec.flags, spec.annotations, { spec.type }, null)
-        }
-    }
+    private val params: List<ClsVariableElement> by lazy { parametersProvider(this) }
 
     private val returnTypeMirror: TypeMirror by lazy {
         if (method.name == "<init>") ClsNoType.VOID
@@ -329,5 +308,3 @@ internal class ClsVariableElement(
     override fun <R, P> accept(v: ElementVisitor<R, P>, p: P): R = v.visitVariable(this, p)
     override fun toString(): String = name
 }
-
-internal val TypeKind.isReferenceOrPrimitive: Boolean get() = isPrimitive || this == TypeKind.DECLARED
