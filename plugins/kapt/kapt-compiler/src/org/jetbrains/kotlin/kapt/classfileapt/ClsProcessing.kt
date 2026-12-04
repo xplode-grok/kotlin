@@ -5,7 +5,14 @@
 
 package org.jetbrains.kotlin.kapt.classfileapt
 
+import com.sun.source.tree.AnnotationTree
+import com.sun.source.tree.ClassTree
+import com.sun.source.tree.CompilationUnitTree
+import com.sun.source.tree.MethodTree
+import com.sun.source.tree.VariableTree
+import com.sun.tools.javac.api.JavacTool
 import org.jetbrains.kotlin.kapt.base.KaptOptions
+import org.jetbrains.kotlin.kapt.base.incremental.IncrementalProcessor
 import org.jetbrains.kotlin.kapt.base.util.KaptLogger
 import org.jetbrains.kotlin.kapt.base.util.info
 import java.io.*
@@ -16,6 +23,7 @@ import javax.lang.model.element.*
 import javax.lang.model.util.Elements
 import javax.lang.model.util.Types
 import javax.tools.Diagnostic
+import javax.tools.DiagnosticListener
 import javax.tools.FileObject
 import javax.tools.JavaFileManager
 import javax.tools.JavaFileObject
@@ -25,7 +33,8 @@ import javax.tools.StandardLocation
 /**
  * Runs annotation processors over a model of the stub task's classfiles and of the classfiles of the dependencies, without stubs and
  * without javac. Copied from FIR KAPT2's `AptRunner`. Java sources of the module and the sources generated in a round are not modeled:
- * later rounds have no root elements.
+ * later rounds have no root elements. Where javac would see them, the run fails: a processor looks up a generated type, or a generated
+ * declaration has an annotation that a processor supports by name.
  */
 internal class ClsRunner(
     private val options: KaptOptions,
@@ -59,20 +68,73 @@ internal class ClsRunner(
                 if (processor !in called && matched.isEmpty() && !takesAll) continue
                 called += processor
                 if (processor.process(matched, roundEnv)) unclaimed -= matched
+                reportMissedGeneratedTypes(processor)
             }
             if (aptMessager.errorRaised) return false
             val generated = aptFiler.takeGeneratedSources()
             logger.info { "Classfile annotation processing: round $round generated ${generated.size} sources" }
             if (generated.isEmpty()) break
+            checkGeneratedSources(generated, processors)
+            if (aptMessager.errorRaised) return false
             roots = emptySet()
             round++
             if (round > MAX_ROUNDS) break
         }
 
         val lastRound = ClsRoundEnvironment(elements, emptySet(), processingOver = true, isErrorRaised = { aptMessager.errorRaised })
-        for (processor in called) processor.process(emptySet(), lastRound)
+        for (processor in called) {
+            processor.process(emptySet(), lastRound)
+            reportMissedGeneratedTypes(processor)
+        }
         aptFiler.takeGeneratedSources()
         return !aptMessager.errorRaised
+    }
+
+    private fun reportMissedGeneratedTypes(processor: Processor) {
+        for (name in elements.missedGeneratedTypes) {
+            aptMessager.printMessage(
+                Diagnostic.Kind.ERROR,
+                "${processor.name} looked up $name, generated in an earlier round, which annotation processing over classfiles does not " +
+                        "see. Set kapt.classfile.apt=false for this module."
+            )
+        }
+        elements.missedGeneratedTypes.clear()
+    }
+
+    /**
+     * Adds the types declared in the generated [sources] to [ClsElementUtils.generatedTypes] and reports those with a declaration annotated
+     * with an annotation that one of [processors] supports by name (not `*`): javac would process them in the next round.
+     */
+    private fun checkGeneratedSources(sources: List<File>, processors: List<Processor>) {
+        val annotated = LinkedHashSet<Triple<CompilationUnitTree, String, String>>()
+        val javac = JavacTool.create()
+        javac.getStandardFileManager(null, null, Charsets.UTF_8).use { fileManager ->
+            val files = fileManager.getJavaFileObjectsFromFiles(sources)
+            for (unit in javac.getTask(null, fileManager, DiagnosticListener<JavaFileObject> {}, null, null, files).parse()) {
+                val pkg = unit.packageName?.toString()
+                if (pkg != null) unit.packageAnnotations.mapTo(annotated) { Triple(unit, pkg, it.annotationType.toString()) }
+                for (type in unit.typeDecls) {
+                    if (type !is ClassTree) continue
+                    forEachType(type, listOfNotNull(pkg, type.simpleName).joinToString(".")) { name, annotations ->
+                        elements.generatedTypes += name
+                        annotations.mapTo(annotated) { Triple(unit, name, it.annotationType.toString()) }
+                    }
+                }
+            }
+        }
+        val exists = { name: String -> name in elements.generatedTypes || env.typeElementByCanonicalName(name) != null }
+        for ([unit, element, annotation] in annotated) {
+            val name = resolveTypeName(unit, annotation, exists) ?: continue
+            val processor = processors.firstOrNull { processor ->
+                processor.supportedAnnotationTypes.any { it != "*" && pattern(it)(name) }
+            } ?: continue
+            aptMessager.printMessage(
+                Diagnostic.Kind.ERROR,
+                "$element, generated in this run, has a declaration annotated with @$name, which ${processor.name} supports: javac " +
+                        "would process it in the next round, annotation processing over classfiles cannot. Set kapt.classfile.apt=false " +
+                        "for this module."
+            )
+        }
     }
 
     private fun pattern(supported: String): (String) -> Boolean = when {
@@ -95,6 +157,41 @@ private fun sourceVersion(options: KaptOptions): SourceVersion {
         ?: options.javacOptions["-release"] ?: return SourceVersion.latestSupported()
     val number = value.removePrefix("1.").toIntOrNull() ?: return SourceVersion.latestSupported()
     return SourceVersion.values().firstOrNull { it.name == "RELEASE_$number" } ?: SourceVersion.latestSupported()
+}
+
+private val Processor.name: String
+    get() = (this as? IncrementalProcessor)?.processorName ?: javaClass.name
+
+/** Calls [action] for [type] and each of its member types with the annotations that javac's rounds see on the type and its members. */
+private fun forEachType(type: ClassTree, name: String, action: (String, List<AnnotationTree>) -> Unit) {
+    val annotations = ArrayList<AnnotationTree>(type.modifiers.annotations)
+    type.typeParameters.flatMapTo(annotations) { it.annotations }
+    for (member in type.members) {
+        when (member) {
+            is ClassTree -> forEachType(member, "$name.${member.simpleName}", action)
+            is MethodTree -> {
+                annotations += member.modifiers.annotations
+                member.typeParameters.flatMapTo(annotations) { it.annotations }
+                member.parameters.flatMapTo(annotations) { it.modifiers.annotations }
+            }
+            is VariableTree -> annotations += member.modifiers.annotations
+        }
+    }
+    action(name, annotations)
+}
+
+/**
+ * The canonical name of the type [name] in [unit], as javac resolves it: the first segment through a single-type import, the package, or
+ * an on-demand import. A qualified name whose first segment is no type is used as is; null if a simple name is not found.
+ */
+private fun resolveTypeName(unit: CompilationUnitTree, name: String, exists: (String) -> Boolean): String? {
+    val first = name.substringBefore('.')
+    val imports = unit.imports.filter { !it.isStatic }.map { it.qualifiedIdentifier.toString() }
+    val resolved = imports.firstOrNull { it.endsWith(".$first") }
+        ?: listOfNotNull(unit.packageName?.toString(), first).joinToString(".").takeIf(exists)
+        ?: (imports.filter { it.endsWith(".*") } + "java.lang.*").map { it.dropLast(1) + first }.firstOrNull(exists)
+        ?: return name.takeIf { '.' in it }
+    return resolved + name.removePrefix(first)
 }
 
 /** A named class: processors print the class of their environment, MapStruct as the compiler that generated the code. */

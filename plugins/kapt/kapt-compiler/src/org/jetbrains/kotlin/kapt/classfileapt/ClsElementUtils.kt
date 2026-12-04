@@ -19,7 +19,17 @@ internal class ClsElementUtils(private val env: ClsEnv, private val types: ClsTy
         return env.packageElement(string)
     }
 
-    override fun getTypeElement(name: CharSequence): TypeElement? = env.typeElementByCanonicalName(name.toString())
+    /** Canonical names of the types in the sources generated in earlier rounds: javac finds them, the model does not. */
+    val generatedTypes = HashSet<String>()
+
+    /** [generatedTypes] that [getTypeElement] was asked for. */
+    val missedGeneratedTypes = LinkedHashSet<String>()
+
+    override fun getTypeElement(name: CharSequence): TypeElement? {
+        val element = env.typeElementByCanonicalName(name.toString())
+        if (element == null && name.toString() in generatedTypes) missedGeneratedTypes += name.toString()
+        return element
+    }
 
     override fun getElementValuesWithDefaults(a: AnnotationMirror): Map<out ExecutableElement, AnnotationValue> =
         (a as ClsAnnotationMirror).valuesWithDefaults()
