@@ -26,6 +26,7 @@ import org.jetbrains.kotlin.kapt.base.util.KaptBaseError
 import org.jetbrains.kotlin.kapt.base.util.KaptLogger
 import org.jetbrains.kotlin.kapt.base.util.info
 import org.jetbrains.kotlin.kapt.base.util.runMemoryLeakDetection
+import org.jetbrains.kotlin.kapt.classfileapt.ClsJavacCheck
 import org.jetbrains.kotlin.kapt.classfileapt.ClsKapt
 import org.jetbrains.kotlin.kapt.classfileapt.ClsOriginWriter
 import org.jetbrains.kotlin.kapt.stubs.KaptStubConverter
@@ -74,11 +75,20 @@ open class FirKaptAnalysisHandlerExtension(
             logger.info(options.logString())
         }
 
-        if (options[KaptFlag.CLASSFILE_APT] && options.incrementalDataOutputDir == null) {
+        // With the switch on, processing runs over classfiles unless a processor needs javac: then this is current KAPT. The stubs mode
+        // decides; the apt mode reads the decision from the stubs directory.
+        val overClassfiles = options[KaptFlag.CLASSFILE_APT] && when {
+            options.mode.generateStubs -> !(ClsJavacCheck.needsJavacInStubTask(options, logger) ?: return false)
+            else -> !ClsJavacCheck.hasJavaStubs(options.stubsOutputDir)
+        }
+        if (overClassfiles && options.incrementalDataOutputDir == null) {
             logger.error("Annotation processing over classfiles needs the incremental data directory (the 'incrementalData' option)")
             return false
         }
 
+        // Whether the stubs mode produced classes. Without them (it reported errors, e.g. a syntax error), the processing over classfiles is
+        // skipped, as javac finds no stubs to process.
+        var stubsProduced = true
         if (options.mode.generateStubs) {
             val updatedConfiguration = configuration.copy().apply {
                 skipBodies = true
@@ -92,8 +102,10 @@ open class FirKaptAnalysisHandlerExtension(
             }
             val disposable = Disposer.newDisposable("K2KaptSession.project")
             try {
-                contextForStubGeneration(disposable, updatedConfiguration)?.use { kaptContext ->
-                    if (options[KaptFlag.CLASSFILE_APT]) writeClassfilesAndOrigins(kaptContext) else generateKotlinSourceStubs(kaptContext)
+                val kaptContext = contextForStubGeneration(disposable, updatedConfiguration)
+                stubsProduced = kaptContext != null
+                kaptContext?.use {
+                    if (overClassfiles) writeClassfilesAndOrigins(it) else generateKotlinSourceStubs(it)
                 }
             } finally {
                 disposeRootInWriteAction(disposable)
@@ -106,7 +118,7 @@ open class FirKaptAnalysisHandlerExtension(
             val processors = processorLoader.loadProcessors()
             if (processors.processors.isEmpty()) return true
 
-            if (options[KaptFlag.CLASSFILE_APT]) return runClassfileAnnotationProcessing(configuration, processors)
+            if (overClassfiles) return if (stubsProduced) runClassfileAnnotationProcessing(configuration, processors) else true
 
             val kaptContext = KaptContext(options, false, logger)
 

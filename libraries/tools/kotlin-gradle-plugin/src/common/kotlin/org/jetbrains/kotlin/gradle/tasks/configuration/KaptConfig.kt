@@ -8,10 +8,10 @@
 package org.jetbrains.kotlin.gradle.tasks.configuration
 
 import org.gradle.api.Project
-import org.gradle.api.artifacts.ExternalModuleDependency
 import org.gradle.api.artifacts.type.ArtifactTypeDefinition
 import org.gradle.api.file.FileCollection
 import org.gradle.api.provider.Provider
+import org.gradle.api.tasks.ClasspathNormalizer
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskProvider
 import org.jetbrains.kotlin.gradle.dsl.KaptExtensionConfig
@@ -222,26 +222,35 @@ internal class KaptWithoutKotlincConfig : KaptConfig<KaptWithoutKotlincTask> {
                     it.add(project.topLevelExtension.coreKotlinLibrariesVersion.map { version ->
                         project.dependencies.kotlinDependency("kotlin-stdlib", version)
                     })
-                    // Annotation processing over classfiles reads them with the compiler's ASM.
-                    if (KaptProperties.isClassfileApt(project).get()) {
-                        it.add(project.provider {
-                            val compiler = "org.jetbrains.kotlin:kotlin-compiler-embeddable:${project.getKotlinPluginVersion()}"
-                            (project.dependencies.create(compiler) as ExternalModuleDependency).apply { isTransitive = false }
-                        })
-                    }
                 })
             }
 
         // With kapt.classfile.apt, the processors run over the stub task's classfiles and origin files, without javac.
         if (KaptProperties.isClassfileApt(project).get()) {
+            // The model reads the classfiles with the compiler's ASM.
+            val compilerClasspath = project.configurations.findResolvable(CLASSFILE_APT_COMPILER_CONFIGURATION_NAME)
+                ?: project.configurations.createResolvable(CLASSFILE_APT_COMPILER_CONFIGURATION_NAME).apply {
+                    isTransitive = false
+                    dependencies.addLater(project.provider {
+                        project.dependencies.create("org.jetbrains.kotlin:kotlin-compiler-embeddable:${project.getKotlinPluginVersion()}")
+                    })
+                }
             configureTask { task ->
                 val classes = kaptGenerateStubsTask.flatMap { it.destinationDirectory }
                 task.classfileApt.set(true)
                 task.classfileAptClasses.set(classes)
+                task.classfileAptCompilerClasspath.from(compilerClasspath)
                 task.inputs.property("kapt.classfile.apt", true)
-                task.inputs.files(classes, kaptGenerateStubsTask.flatMap { it.stubsDir })
+                // The origin files only: the Java stubs of a fallback are in `source`, their `.kapt_metadata` are no input, as without
+                // the switch.
+                val origins = kaptGenerateStubsTask.flatMap { it.stubsDir }
+                    .map { dir -> dir.asFileTree.matching { it.include("**/*.kapt_origin") } }
+                task.inputs.files(classes, origins)
                     .withPropertyName("classfileAptStubs")
                     .withPathSensitivity(PathSensitivity.RELATIVE)
+                task.inputs.files(compilerClasspath)
+                    .withPropertyName("classfileAptCompilerClasspath")
+                    .withNormalizer(ClasspathNormalizer::class.java)
             }
         }
 
@@ -265,3 +274,6 @@ internal class KaptWithoutKotlincConfig : KaptConfig<KaptWithoutKotlincTask> {
         }
     }
 }
+
+/** With `kapt.classfile.apt`: the compiler, whose ASM the kapt task's model reads classfiles with. */
+private const val CLASSFILE_APT_COMPILER_CONFIGURATION_NAME = "kotlinKaptClassfileAptCompiler"

@@ -8,6 +8,7 @@ package org.jetbrains.kotlin.gradle.tasks.configuration
 import org.gradle.api.Project
 import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
+import org.gradle.api.tasks.ClasspathNormalizer
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.api.tasks.compile.AbstractCompile
 import org.jetbrains.kotlin.gradle.dsl.ExplicitApiMode
@@ -50,6 +51,15 @@ internal class KaptGenerateStubsConfig : BaseKotlinCompileConfig<KaptGenerateStu
     }
 
     private fun configureFromExtension(kaptExtension: KaptExtensionConfig) {
+        // With kapt.classfile.apt, the task checks whether a processor needs javac and then writes Java stubs instead of origin files:
+        // the processor classpath is an input.
+        if (KaptProperties.isClassfileApt(project).get()) {
+            configureTask { task ->
+                task.inputs.files(task.kaptClasspath)
+                    .withPropertyName("classfileAptProcessorClasspath")
+                    .withNormalizer(ClasspathNormalizer::class.java)
+            }
+        }
         configureTask { task ->
             task.verbose.set(KaptTask.queryKaptVerboseProperty(project))
             if (kaptExtension is KaptExtension) {

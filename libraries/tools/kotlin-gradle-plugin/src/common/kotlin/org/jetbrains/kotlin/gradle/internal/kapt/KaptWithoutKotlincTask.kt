@@ -87,8 +87,9 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
     val isolateProcessorsFromBuildClasspath: Property<Boolean> = objectFactory.propertyWithConvention(false)
 
     /**
-     * With `kapt.classfile.apt`: the processors run over the stub task's classfiles and origin files instead of javac over stubs. The
-     * configuration then registers the switch and the stub task's outputs as inputs; with the switch off the task has no new input.
+     * With `kapt.classfile.apt`: the processors run over the stub task's classfiles and origin files instead of javac over stubs, unless
+     * the stub task wrote Java stubs because a processor needs javac. The configuration then registers the switch and the stub task's
+     * outputs as inputs; with the switch off the task has no new input.
      */
     @get:Internal
     internal val classfileApt: Property<Boolean> = objectFactory.propertyWithConvention(false)
@@ -96,6 +97,13 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
     /** With `kapt.classfile.apt`: the stub task's classfiles, its incremental data directory. */
     @get:Internal
     internal abstract val classfileAptClasses: DirectoryProperty
+
+    /**
+     * With `kapt.classfile.apt`: the compiler, whose ASM reads the classfiles. Added to the worker's kapt class loader only when the
+     * processors run over classfiles, so that a run with javac has the switch-off worker.
+     */
+    @get:Internal
+    internal abstract val classfileAptCompilerClasspath: ConfigurableFileCollection
 
     init {
         // Skip annotation processing if no annotation processors were provided.
@@ -139,8 +147,12 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
         checkProcessorCachingSetup()
         checkAnnotationProcessorClasspath()
 
-        val classfileApt = classfileApt.get()
-        val incrementalChanges = if (classfileApt) {
+        // With the switch on, the stub task wrote Java stubs instead of origin files if a processor needs javac: then this is current KAPT.
+        val overClassfiles = classfileApt.get() && stubsDir.asFile.get().walkTopDown().none { it.isFile && it.name.endsWith(".java") }
+        if (classfileApt.get() && !overClassfiles) {
+            logger.info("Annotation processing over classfiles: the stub task wrote Java stubs, a processor needs javac; running javac")
+        }
+        val incrementalChanges = if (overClassfiles) {
             // KAPT's incremental annotation processing analyses javac's trees of the changed stubs; over classfiles, all classes are
             // processed on every run.
             cleanOutputsAndLocalState("Annotation processing over classfiles is not incremental")
@@ -168,7 +180,7 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
             if (includeCompileClasspath.get()) add("INCLUDE_COMPILE_CLASSPATH")
             if (incrementalChanges is KaptIncrementalChanges.Known) add("INCREMENTAL_APT")
             if (isolateProcessorsFromBuildClasspath.get()) add("ISOLATE_PROCESSORS_FROM_BUILD_CLASSPATH")
-            if (classfileApt) add(CLASSFILE_APT_FLAG)
+            if (overClassfiles) add(CLASSFILE_APT_FLAG)
         }
 
         val optionsForWorker = KaptOptionsForWorker(
@@ -197,7 +209,7 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
             detectMemoryLeaks.get().name,
 
             disableClassloaderCacheForProcessors,
-            classfileAptClasses.orNull?.asFile?.takeIf { classfileApt },
+            classfileAptClasses.orNull?.asFile?.takeIf { overClassfiles },
         )
 
         val kaptClasspath = kaptJars
@@ -210,7 +222,8 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
             isolationMode,
             optionsForWorker,
             toolsJarURLSpec,
-            kaptClasspath
+            kaptClasspath,
+            if (overClassfiles) classfileAptCompilerClasspath.files.toList() else emptyList(),
         )
     }
 
@@ -237,7 +250,8 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
         isolationMode: IsolationMode,
         optionsForWorker: KaptOptionsForWorker,
         toolsJarURLSpec: String,
-        kaptClasspath: FileCollection
+        kaptClasspath: FileCollection,
+        classfileAptClasspath: List<File>,
     ) {
         val workQueue = when (isolationMode) {
             IsolationMode.PROCESS -> workerExecutor.processIsolation {
@@ -266,6 +280,7 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
             it.workerOptions.set(optionsForWorker)
             it.toolsJarURLSpec.set(toolsJarURLSpec)
             it.kaptClasspath.setFrom(kaptClasspath)
+            it.classfileAptClasspath.setFrom(classfileAptClasspath)
             it.classloadersCacheSize.set(classLoadersCacheSize)
             it.isolateProcessorsFromBuildClasspath.set(isolateProcessorsFromBuildClasspath)
         }
@@ -283,6 +298,7 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
         val workerOptions: Property<KaptOptionsForWorker>
         val toolsJarURLSpec: Property<String>
         val kaptClasspath: ConfigurableFileCollection
+        val classfileAptClasspath: ConfigurableFileCollection
         val classloadersCacheSize: Property<Int>
         val isolateProcessorsFromBuildClasspath: Property<Boolean>
     }
@@ -319,7 +335,8 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
                 parameters.toolsJarURLSpec.get(),
                 parameters.kaptClasspath.toList(),
                 parameters.classloadersCacheSize.get(),
-                parameters.isolateProcessorsFromBuildClasspath.get()
+                parameters.isolateProcessorsFromBuildClasspath.get(),
+                parameters.classfileAptClasspath.toList(),
             ).run()
         }
     }
@@ -348,6 +365,8 @@ private class KaptExecution @Inject constructor(
     val kaptClasspath: List<File>,
     val classloadersCacheSize: Int,
     val isolateProcessorsFromBuildClasspath: Boolean,
+    /** With annotation processing over classfiles: the compiler, for its ASM. Empty otherwise. */
+    val classfileAptClasspath: List<File>,
 ) : Runnable {
     private companion object {
         private const val JAVAC_CONTEXT_CLASS = "com.sun.tools.javac.util.Context"
@@ -425,7 +444,7 @@ private class KaptExecution @Inject constructor(
             URLClassLoader(arrayOf(URL(toolsJarURLSpec)), rootClassLoader)
         else rootClassLoader
 
-        return URLClassLoader(kaptClasspath.map { it.toURI().toURL() }.toTypedArray(), classLoaderWithToolsJar)
+        return URLClassLoader((kaptClasspath + classfileAptClasspath).map { it.toURI().toURL() }.toTypedArray(), classLoaderWithToolsJar)
     }
 
     private fun javacIsAlreadyHere(): Boolean {
