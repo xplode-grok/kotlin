@@ -128,11 +128,11 @@
                 </includes>
             </resource>
             <resource>
-              <directory>${project.basedir}/../../../license</directory>
-              <targetPath>META-INF</targetPath>
-              <includes>
-                <include>LICENSE.txt</include>
-              </includes>
+                <directory>${project.basedir}/../../../license</directory>
+                <targetPath>META-INF</targetPath>
+                <includes>
+                    <include>LICENSE.txt</include>
+                </includes>
             </resource>
         </resources>
 
