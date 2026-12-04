@@ -40,13 +40,13 @@ internal class ClsRunner(
     private val processingEnv =
         ClsProcessingEnvironment(options.processingOptions, aptMessager, aptFiler, elements, types, sourceVersion(options))
 
-    /** Returns `false` if a processor reported an error. */
-    fun run(processors: List<Processor>): Boolean {
+    /** Runs [processors] with [rootElements] as the first round's root elements. Returns `false` if a processor reported an error. */
+    fun run(processors: List<Processor>, rootElements: List<Element>): Boolean {
         for (processor in processors) processor.init(processingEnv)
         val supported = processors.associateWith { processor -> processor.supportedAnnotationTypes.map { pattern(it) } }
         val called = LinkedHashSet<Processor>()
 
-        var roots: Set<Element> = env.sourceRoots.toSet()
+        var roots: Set<Element> = rootElements.toSet()
         var round = 1
         while (true) {
             val roundEnv = ClsRoundEnvironment(elements, roots, processingOver = false, isErrorRaised = { aptMessager.errorRaised })

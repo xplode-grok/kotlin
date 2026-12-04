@@ -8,7 +8,11 @@ package org.jetbrains.kotlin.kapt.classfileapt
 import org.jetbrains.kotlin.kapt.base.KaptFlag
 import org.jetbrains.kotlin.kapt.base.KaptOptions
 import org.jetbrains.kotlin.kapt.base.ProcessorLoaderImpl
+import org.jetbrains.kotlin.kapt.base.computeSourcesToReprocess
+import org.jetbrains.kotlin.kapt.base.finishIncrementalProcessing
 import org.jetbrains.kotlin.kapt.base.incremental.IncrementalProcessor
+import org.jetbrains.kotlin.kapt.base.incremental.JavaClassCacheManager
+import org.jetbrains.kotlin.kapt.base.incremental.SourcesToReprocess
 import org.jetbrains.kotlin.kapt.base.logString
 import org.jetbrains.kotlin.kapt.base.util.KaptBaseError
 import org.jetbrains.kotlin.kapt.base.util.KaptLogger
@@ -53,13 +57,64 @@ object ClsKapt {
         if (processors.isEmpty()) return
         val start = System.currentTimeMillis()
         val succeeded = ClsEnv(options, jdkHome).use { env ->
+            val cacheManager = options.incrementalCache?.let { JavaClassCacheManager(it, logger) }
+            val incremental = cacheManager?.let { ClsIncremental(env, it.javaCache) }
             try {
-                ClsRunner(options, logger, env).run(processors)
-            } catch (e: Throwable) {
-                throw KaptBaseError(KaptBaseError.Kind.EXCEPTION, e)
+                processWithCache(env, logger, processors, cacheManager, incremental).also { if (it) incremental?.deleteUntrustedClasses() }
+            } finally {
+                incremental?.writeGeneratedStructures()
+                cacheManager?.close()
             }
         }
         logger.info { "Classfile annotation processing took ${System.currentTimeMillis() - start} ms" }
         if (!succeeded) throw KaptBaseError(KaptBaseError.Kind.ERROR_RAISED)
+    }
+
+    /**
+     * KAPT's incremental annotation processing as `KaptContext` and `doAnnotationProcessing` run it over stubs: the classfiles and origin
+     * files changed stand for their classes' stubs, and an incremental run's root elements are the classes to reprocess.
+     */
+    private fun processWithCache(
+        env: ClsEnv,
+        logger: KaptLogger,
+        processors: List<IncrementalProcessor>,
+        cacheManager: JavaClassCacheManager?,
+        incremental: ClsIncremental?,
+    ): Boolean {
+        val options = env.options
+        val changedFiles = incremental?.changedUnits(options.changedFiles) ?: options.changedFiles
+        // Current KAPT's javac records the generated sources' structures as it enters them; here they come before the next run.
+        val cacheIsComplete = incremental == null || !options[KaptFlag.INCREMENTAL_APT] || incremental.addGeneratedStructures()
+        val sourcesToReprocess = computeSourcesToReprocess(options, cacheManager, logger, changedFiles, cacheIsComplete)
+        // A full rebuild records every structure again: current KAPT keeps the old ones, so a stub that changed keeps its old edges.
+        if (sourcesToReprocess is SourcesToReprocess.FullRebuild) cacheManager?.javaCache?.invalidateAll()
+        // Current KAPT also reprocesses some types by name (`unchangedAggregatedTypes`): classes the processors generated. The model does
+        // not show them, so no processor records one as its origin, and the list stays empty.
+        val roots = when (sourcesToReprocess) {
+            is SourcesToReprocess.FullRebuild -> env.sourceRoots
+            is SourcesToReprocess.Incremental -> incremental!!.rootsOf(sourcesToReprocess.toReprocess)
+        }
+
+        // As `doAnnotationProcessing`, with the paths of the stubs the processed classes stand for.
+        if (roots.isEmpty()) {
+            if (logger.isVerbose) {
+                logger.info("Skipping annotation processing as all sources are up-to-date.")
+            }
+            return true
+        }
+        if (logger.isVerbose) {
+            logger.info("Processing java sources with annotation processors: ${roots.joinToString { env.unitKey(it.node.name).path }}")
+            logger.info("Processing types with annotation processors: ")
+        }
+
+        // As javac's listener at ENTER, before the processors run.
+        val analysis = incremental?.takeIf { processors.none { it.isUnableToRunIncrementally() } }?.apply { addSourceStructures(roots) }
+        val succeeded = try {
+            ClsRunner(options, logger, env).run(processors, roots)
+        } catch (e: Throwable) {
+            throw KaptBaseError(KaptBaseError.Kind.EXCEPTION, e)
+        }
+        finishIncrementalProcessing(cacheManager, processors, analysis, logger)
+        return succeeded
     }
 }

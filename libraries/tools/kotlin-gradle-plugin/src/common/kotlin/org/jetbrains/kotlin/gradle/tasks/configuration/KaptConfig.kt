@@ -12,7 +12,6 @@ import org.gradle.api.artifacts.type.ArtifactTypeDefinition
 import org.gradle.api.file.FileCollection
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.ClasspathNormalizer
-import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskProvider
 import org.jetbrains.kotlin.gradle.dsl.KaptExtensionConfig
 import org.jetbrains.kotlin.gradle.dsl.topLevelExtension
@@ -240,13 +239,13 @@ internal class KaptWithoutKotlincConfig : KaptConfig<KaptWithoutKotlincTask> {
                 task.classfileAptClasses.set(classes)
                 task.classfileAptCompilerClasspath.from(compilerClasspath)
                 task.inputs.property("kapt.classfile.apt", true)
+                // The classfiles as the model reads them, without META-INF (the worker still gets the whole directory).
+                val classfiles = classes.map { dir -> dir.asFileTree.matching { it.include("**/*.class").exclude("META-INF/**") } }
                 // The origin files only: the Java stubs of a fallback are in `source`, their `.kapt_metadata` are no input, as without
                 // the switch.
                 val origins = kaptGenerateStubsTask.flatMap { it.stubsDir }
                     .map { dir -> dir.asFileTree.matching { it.include("**/*.kapt_origin") } }
-                task.inputs.files(classes, origins)
-                    .withPropertyName("classfileAptStubs")
-                    .withPathSensitivity(PathSensitivity.RELATIVE)
+                task.classfileAptStubs.from(classfiles, origins)
                 task.inputs.files(compilerClasspath)
                     .withPropertyName("classfileAptCompilerClasspath")
                     .withNormalizer(ClasspathNormalizer::class.java)
