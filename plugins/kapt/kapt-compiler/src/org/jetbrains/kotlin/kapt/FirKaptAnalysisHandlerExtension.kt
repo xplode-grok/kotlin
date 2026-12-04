@@ -75,11 +75,15 @@ open class FirKaptAnalysisHandlerExtension(
             logger.info(options.logString())
         }
 
-        // With the switch on, processing runs over classfiles unless a processor needs javac: then this is current KAPT. The stubs mode
-        // decides; the apt mode reads the decision from the stubs directory. The caller passes the switch only without Java sources.
+        // With the switch on, processing runs over classfiles unless error types are corrected (not supported yet) or a processor needs
+        // javac: then this is current KAPT. The stubs mode decides; the apt mode reads the decision from the stubs directory. The caller
+        // passes the switch only without Java sources.
         val overClassfiles = options[KaptFlag.CLASSFILE_APT] && when {
-            options.mode.generateStubs -> !(ClsJavacCheck.needsJavacInStubTask(options, logger) ?: return false)
-            else -> !ClsJavacCheck.hasJavaStubs(options.stubsOutputDir)
+            !options.mode.generateStubs -> !ClsJavacCheck.hasJavaStubs(options.stubsOutputDir)
+            options[KaptFlag.CORRECT_ERROR_TYPES] -> false.also {
+                logger.info { "Classfile annotation processing: falling back to stubs and javac: correctErrorTypes is not supported" }
+            }
+            else -> !(ClsJavacCheck.needsJavacInStubTask(options, logger) ?: return false)
         }
         if (overClassfiles && options.incrementalDataOutputDir == null) {
             logger.error("Annotation processing over classfiles needs the incremental data directory (the 'incrementalData' option)")
