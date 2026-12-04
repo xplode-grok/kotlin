@@ -160,7 +160,8 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
         // With the switch on, the stub task wrote Java stubs instead of origin files if a processor needs javac: then this is current KAPT.
         val classfileApt = classfileAptClasses.isPresent
         val overClassfiles = classfileApt && stubsDir.asFile.get().walkTopDown().none { it.isFile && it.name.endsWith(".java") }
-        if (classfileApt && !overClassfiles) {
+        // With Java sources the stub task wrote Java stubs for them, and logged it.
+        if (classfileApt && !overClassfiles && source.files.all { it.startsWith(stubsDir.asFile.get()) }) {
             logger.info("Annotation processing over classfiles: the stub task wrote Java stubs, a processor needs javac; running javac")
         }
         // KAPT's caches over classfiles and over stubs must not be mixed: the local state records the mode, and a change of the mode

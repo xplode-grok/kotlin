@@ -52,6 +52,20 @@ internal object ClsJavacCheck {
     }
 
     /**
+     * The stub task's check for the module's Java sources, which current KAPT passes to javac with the stubs and the model does not show:
+     * returns true, logging the first one, if there is any. KAPT's own outputs do not count, as in the kapt task's sources.
+     */
+    fun hasJavaSources(options: KaptOptions, logger: KaptLogger): Boolean {
+        val outputs = listOfNotNull(options.sourcesOutputDir, options.classesOutputDir, options.getKotlinGeneratedSourcesDirectory())
+            .map { it.absoluteFile.normalize() }
+        val first = options.javaSourceRoots.asSequence().flatMap { it.walkTopDown() }.firstOrNull { file ->
+            file.isFile && file.extension == "java" && outputs.none { file.absoluteFile.normalize().startsWith(it) }
+        } ?: return false
+        logger.info { "Classfile annotation processing: falling back to stubs and javac: the module has Java sources ($first)" }
+        return true
+    }
+
+    /**
      * The kapt task's guard over classfiles: fails if a processor it loads needs javac, which the stub task did not see (processors found
      * on the compile classpath change without a non-incremental stub run).
      */
