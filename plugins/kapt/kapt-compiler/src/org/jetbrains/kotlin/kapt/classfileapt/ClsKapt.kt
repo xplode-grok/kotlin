@@ -37,8 +37,6 @@ object ClsKapt {
         val logger = WriterBackedKaptLogger(options[KaptFlag.VERBOSE])
         logger.info { options.logString("annotation processing over classfiles") }
 
-        ClsJavacCheck.checkInKaptTask(options, logger)
-
         ProcessorLoaderImpl(options, logger).use { processorLoader ->
             val processors = processorLoader.loadProcessors(findClassLoaderWithJavac())
             process(options, logger, processors.processors, jdkHome = null)

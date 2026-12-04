@@ -24,6 +24,9 @@ internal object ClsJavacCheck {
     private const val SERVICE_FILE = "META-INF/services/javax.annotation.processing.Processor"
     private val JAVAC_PACKAGES = listOf("com/sun/source/", "com/sun/tools/javac/")
 
+    /** In the incremental data directory: the last run's result for each jar, so that a run reads only the jars that changed. */
+    private const val CACHE_FILE = "kapt-javac-check"
+
     /**
      * The stub task's check: returns true if a processor needs javac, logging each such processor and the check's time. Fails (returns
      * null after logging an error) if the stubs directory holds the outputs of a previous run that decided otherwise: an incremental run
@@ -51,20 +54,6 @@ internal object ClsJavacCheck {
         return needsJavac
     }
 
-    /**
-     * The kapt task's guard over classfiles: fails if a processor it loads needs javac, which the stub task did not see (processors found
-     * on the compile classpath change without a non-incremental stub run).
-     */
-    fun checkInKaptTask(options: KaptOptions, logger: KaptLogger) {
-        val result = check(options)
-        logger.info { "Classfile annotation processing: javac guard took ${result.millis} ms" }
-        val flagged = result.flagged.firstOrNull() ?: return
-        val message = "Classfile annotation processing: $flagged, so it needs javac, " +
-                "but the stub task wrote no Java stubs; run a clean build"
-        logger.error(message)
-        error(message)
-    }
-
     /** [flagged] describes each processor that needs javac: the first javac class its entry references, and the class that does. */
     private class Result(val flagged: List<String>, val millis: Long, val processors: Int, val classes: Int)
 
@@ -76,6 +65,11 @@ internal object ClsJavacCheck {
             if (options[KaptFlag.INCLUDE_COMPILE_CLASSPATH]) addAll(options.compileClasspath)
         }.toList()
         val names = options.processors.ifEmpty { serviceNames(classpath) }
+        // Lines `size lastModified path<TAB>javacClass fromClass`, with nothing after the tab for a jar without javac references.
+        // Directories are not cached: their time does not change with their files.
+        val cacheFile = options.incrementalDataOutputDir?.resolve(CACHE_FILE)
+        val cache = cacheFile?.takeIf { it.isFile }?.readLines().orEmpty().associate { it.substringBefore('\t') to it.substringAfter('\t') }
+        val newCache = LinkedHashMap<String, String>()
         val entries = LinkedHashMap<File, JavacReference?>()
         var classes = 0
         val flagged = ArrayList<String>()
@@ -85,8 +79,16 @@ internal object ClsJavacCheck {
                 val entry = loader.getResource(path)?.let { entryOf(it.toURI(), path) } ?: continue
                 // Not getOrPut: it would read an entry with no javac reference again for every processor it defines.
                 val reference = if (entry in entries) entries[entry] else {
-                    val [count, found] = javacReference(entry)
-                    classes += count
+                    val key = if (entry.isFile) "${entry.length()} ${entry.lastModified()} $entry" else null
+                    val cached = key?.let { cache[it] }
+                    val found = if (cached != null) {
+                        cached.takeIf { it.isNotEmpty() }?.split(' ')?.let { JavacReference(it[0], it[1]) }
+                    } else {
+                        val [count, found] = javacReference(entry)
+                        classes += count
+                        found
+                    }
+                    if (key != null) newCache[key] = found?.let { "${it.javacClass} ${it.fromClass}" }.orEmpty()
                     entries[entry] = found
                     found
                 }
@@ -95,6 +97,7 @@ internal object ClsJavacCheck {
                 flagged += "$name references ${reference.javacClass}$inClass"
             }
         }
+        cacheFile?.apply { parentFile.mkdirs() }?.writeText(newCache.entries.joinToString("") { "${it.key}\t${it.value}\n" })
         return Result(flagged, System.currentTimeMillis() - start, names.size, classes)
     }
 
