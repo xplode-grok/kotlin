@@ -75,11 +75,10 @@ open class FirKaptAnalysisHandlerExtension(
             logger.info(options.logString())
         }
 
-        // With the switch on, processing runs over classfiles unless the module has Java sources or a processor needs javac: then this is
-        // current KAPT. The stubs mode decides; the apt mode reads the decision from the stubs directory.
+        // With the switch on, processing runs over classfiles unless a processor needs javac: then this is current KAPT. The stubs mode
+        // decides; the apt mode reads the decision from the stubs directory. The caller passes the switch only without Java sources.
         val overClassfiles = options[KaptFlag.CLASSFILE_APT] && when {
-            options.mode.generateStubs ->
-                !ClsJavacCheck.hasJavaSources(options, logger) && !(ClsJavacCheck.needsJavacInStubTask(options, logger) ?: return false)
+            options.mode.generateStubs -> !(ClsJavacCheck.needsJavacInStubTask(options, logger) ?: return false)
             else -> !ClsJavacCheck.hasJavaStubs(options.stubsOutputDir)
         }
         if (overClassfiles && options.incrementalDataOutputDir == null) {

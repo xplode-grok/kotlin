@@ -336,14 +336,20 @@ class Kapt3GradleSubplugin @Inject internal constructor() :
             it.stubsDir.set(getKaptStubsDir())
             it.destinationDirectory.set(getKaptIncrementalDataDir())
             it.kaptClasspath.from(kaptClasspathConfigurations)
-            // With kapt.classfile.apt, a module with Java sources falls back to current KAPT, as the task decides: when the module gains
-            // or loses them, the task runs non-incrementally. KAPT's own outputs do not count, as in the kapt task's sources.
+            // With kapt.classfile.apt, the task gets the `classfileApt` option only if the module has no Java sources (KAPT's own outputs
+            // do not count, as in the kapt task's sources). Mapped from `elements`, not in `project.provider`, so that the configuration
+            // cache does not freeze the decision.
             if (KaptProperties.isClassfileApt(project).get()) {
                 val kaptOutputs = listOf(
                     project.getKaptGeneratedSourcesDirectory(sourceSetName), project.getKaptGeneratedClassesDirectory(sourceSetName)
                 ).map { dir -> dir.get().asFile }
-                it.inputs.property("classfileAptHasJavaSources", it.javaSources.elements.map { files ->
+                val hasJavaSources = it.javaSources.elements.map { files ->
                     files.any { file -> kaptOutputs.none { dir -> file.asFile.startsWith(dir) } }
+                }
+                it.pluginOptions.add(hasJavaSources.map { has ->
+                    CompilerPluginOptions().apply {
+                        if (!has) addPluginArgument(KAPT_SUBPLUGIN_ID, SubpluginOption("classfileApt", "true"))
+                    }
                 })
             }
         }

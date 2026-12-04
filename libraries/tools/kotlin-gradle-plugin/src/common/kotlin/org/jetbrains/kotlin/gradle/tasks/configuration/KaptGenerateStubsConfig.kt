@@ -21,7 +21,6 @@ import org.jetbrains.kotlin.gradle.internal.kapt.KaptProperties
 import org.jetbrains.kotlin.gradle.plugin.KaptExtension
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilationInfo
-import org.jetbrains.kotlin.gradle.plugin.SubpluginOption
 import org.jetbrains.kotlin.gradle.tasks.BaseKapt
 import org.jetbrains.kotlin.gradle.tasks.CompilerPluginOptions
 import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
@@ -91,10 +90,6 @@ internal class KaptGenerateStubsConfig : BaseKotlinCompileConfig<KaptGenerateStu
                 kaptStubsDir = objectFactory.fileCollection().from(task.stubsDir.asFile)
             ).forEach {
                 compilerPluginOptions.addPluginArgument(KAPT_SUBPLUGIN_ID, it)
-            }
-            // With kapt.classfile.apt, the task writes origin files instead of Java stubs; the kapt task processes over its classfiles.
-            if (KaptProperties.isClassfileApt(project).get()) {
-                compilerPluginOptions.addPluginArgument(KAPT_SUBPLUGIN_ID, SubpluginOption("classfileApt", "true"))
             }
             return@provider compilerPluginOptions
         }

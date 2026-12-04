@@ -157,12 +157,14 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
         checkProcessorCachingSetup()
         checkAnnotationProcessorClasspath()
 
-        // With the switch on, the stub task wrote Java stubs instead of origin files if a processor needs javac: then this is current KAPT.
+        // With the switch on, the stub task wrote Java stubs instead of origin files if the module has Java sources or a processor needs
+        // javac: then this is current KAPT.
         val classfileApt = classfileAptClasses.isPresent
         val overClassfiles = classfileApt && stubsDir.asFile.get().walkTopDown().none { it.isFile && it.name.endsWith(".java") }
-        // With Java sources the stub task wrote Java stubs for them, and logged it.
-        if (classfileApt && !overClassfiles && source.files.all { it.startsWith(stubsDir.asFile.get()) }) {
-            logger.info("Annotation processing over classfiles: the stub task wrote Java stubs, a processor needs javac; running javac")
+        if (classfileApt && !overClassfiles) {
+            val hasJavaSources = source.files.any { !it.startsWith(stubsDir.asFile.get()) }
+            val reason = if (hasJavaSources) "the module has Java sources" else "a processor needs javac"
+            logger.info("Annotation processing over classfiles: the stub task wrote Java stubs ($reason); running javac")
         }
         // KAPT's caches over classfiles and over stubs must not be mixed: the local state records the mode, and a change of the mode
         // rebuilds from scratch. Not with the switch off, nor without incremental annotation processing (no local state, every run
