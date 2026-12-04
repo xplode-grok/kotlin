@@ -522,7 +522,7 @@ object NewCommonSuperTypeCalculator {
         // CS(In<X>, In<Y>) = In<X & Y>
         // CS(Inv<X>, Inv<Y>) =
         //                     Inv<X>            if X == Y with `stubTypesEqualToAnything = false`
-        //                     Inv<CS(X, Y)>     if CS(X, Y) == X == Y with stubTypesEqualToAnything = true and ImprovedVarianceInCst is enabled
+        //                     Inv<CS(X, Y)>     if CS(X, Y) == X == Y with stubTypesEqualToAnything = true in K2
         //                     Inv<out CS(X, Y)> otherwise
         if (asOut) {
             val argumentTypes = arguments.map { it.getType()!! }
@@ -546,7 +546,7 @@ object NewCommonSuperTypeCalculator {
                 // where the only stub types we can encounter here are 'stub types for type variables in subtyping'
                 // from ResultTypeResolver.
                 val variance = if (
-                    c.supportsImprovedVarianceInCst() &&
+                    c.supportsImprovedVarianceInCst &&
                     argumentTypes.all { AbstractTypeChecker.equalTypes(c, it, cst, stubTypesEqualToAnything = true) }
                 ) {
                     TypeVariance.INV

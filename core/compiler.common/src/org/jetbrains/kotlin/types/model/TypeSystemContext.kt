@@ -168,6 +168,14 @@ interface TypeSystemCommonSuperTypesContext : TypeSystemContext, TypeSystemTypeF
 
     fun KotlinTypeMarker.canHaveUndefinedNullability(): Boolean
 
+    /**
+     * Whether the common super-type calculation may use INV variance for the CST
+     * when it is equal to all arguments with `stubTypesEqualToAnything = true`.
+     * Supported by K2/IR type systems, but not by the classic (K1) one.
+     */
+    val supportsImprovedVarianceInCst: Boolean
+        get() = false
+
     fun RigidTypeMarker.isExtensionFunction(): Boolean
 
     // TODO: KT-71905: consider removing all typeDepth() and typeDepthForApproximation() functions
@@ -193,8 +201,6 @@ interface TypeSystemCommonSuperTypesContext : TypeSystemContext, TypeSystemTypeF
     fun unionTypeAttributes(types: List<KotlinTypeMarker>): List<AnnotationMarker>
 
     fun KotlinTypeMarker.replaceCustomAttributes(newAttributes: List<AnnotationMarker>): KotlinTypeMarker
-
-    fun supportsImprovedVarianceInCst(): Boolean
 }
 
 // This interface is only used to declare that implementing class is supposed to be used as a TypeSystemInferenceExtensionContext component
