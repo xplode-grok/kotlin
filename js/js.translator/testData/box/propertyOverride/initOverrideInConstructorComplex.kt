@@ -1,4 +1,3 @@
-// LANGUAGE: -ProhibitOpenValDeferredInitialization
 // Test for KT-5673
 
 package foo
