@@ -83,9 +83,11 @@ internal object ClsJavacCheck {
             for (name in names) {
                 val path = name.replace('.', '/') + ".class"
                 val entry = loader.getResource(path)?.let { entryOf(it.toURI(), path) } ?: continue
-                val reference = entries.getOrPut(entry) {
+                // Not getOrPut: it would read an entry with no javac reference again for every processor it defines.
+                val reference = if (entry in entries) entries[entry] else {
                     val [count, found] = javacReference(entry)
                     classes += count
+                    entries[entry] = found
                     found
                 }
                 if (reference == null) continue
