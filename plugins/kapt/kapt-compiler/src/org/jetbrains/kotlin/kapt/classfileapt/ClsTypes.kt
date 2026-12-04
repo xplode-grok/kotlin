@@ -5,7 +5,6 @@
 
 package org.jetbrains.kotlin.kapt.classfileapt
 
-import org.jetbrains.kotlin.resolve.jvm.JvmPrimitiveType
 import javax.lang.model.element.Element
 import javax.lang.model.element.ElementKind
 import javax.lang.model.element.ExecutableElement
@@ -233,14 +232,14 @@ internal class ClsTypes(private val env: ClsEnv) : Types {
     }
 
     override fun boxedClass(p: PrimitiveType): TypeElement {
-        val name = JvmPrimitiveType.entries.firstOrNull { it.name == p.kind.name }?.wrapperFqName?.asString()?.replace('.', '/')
+        val name = ClsPrimitive.entries.firstOrNull { it.name == p.kind.name }?.wrapper?.replace('.', '/')
             ?: throw IllegalArgumentException("Not a primitive type: $p")
         return env.typeElement(name) ?: error("No $name")
     }
 
     private fun unboxedOrNull(t: TypeMirror): PrimitiveType? {
         val name = (t as? ClsDeclaredType)?.element?.qualifiedName?.toString() ?: return null
-        val type = JvmPrimitiveType.entries.firstOrNull { it.wrapperFqName.asString() == name } ?: return null
+        val type = ClsPrimitive.entries.firstOrNull { it.wrapper == name } ?: return null
         return ClsPrimitiveType.of(TypeKind.valueOf(type.name))
     }
 

@@ -11,7 +11,6 @@ import org.gradle.api.Project
 import org.gradle.api.artifacts.type.ArtifactTypeDefinition
 import org.gradle.api.file.FileCollection
 import org.gradle.api.provider.Provider
-import org.gradle.api.tasks.ClasspathNormalizer
 import org.gradle.api.tasks.TaskProvider
 import org.jetbrains.kotlin.gradle.dsl.KaptExtensionConfig
 import org.jetbrains.kotlin.gradle.dsl.topLevelExtension
@@ -226,18 +225,9 @@ internal class KaptWithoutKotlincConfig : KaptConfig<KaptWithoutKotlincTask> {
 
         // With kapt.classfile.apt, the processors run over the stub task's classfiles and origin files, without javac.
         if (KaptProperties.isClassfileApt(project).get()) {
-            // The model reads the classfiles with the compiler's ASM.
-            val compilerClasspath = project.configurations.findResolvable(CLASSFILE_APT_COMPILER_CONFIGURATION_NAME)
-                ?: project.configurations.createResolvable(CLASSFILE_APT_COMPILER_CONFIGURATION_NAME).apply {
-                    isTransitive = false
-                    dependencies.addLater(project.provider {
-                        project.dependencies.create("org.jetbrains.kotlin:kotlin-compiler-embeddable:${project.getKotlinPluginVersion()}")
-                    })
-                }
             configureTask { task ->
                 val classes = kaptGenerateStubsTask.flatMap { it.destinationDirectory }
                 task.classfileAptClasses.set(classes)
-                task.classfileAptCompilerClasspath.from(compilerClasspath)
                 task.inputs.property("kapt.classfile.apt", true)
                 // The classfiles as the model reads them, without META-INF (the worker still gets the whole directory).
                 val classfiles = classes.map { dir -> dir.asFileTree.matching { it.include("**/*.class").exclude("META-INF/**") } }
@@ -246,9 +236,6 @@ internal class KaptWithoutKotlincConfig : KaptConfig<KaptWithoutKotlincTask> {
                 val origins = kaptGenerateStubsTask.flatMap { it.stubsDir }
                     .map { dir -> dir.asFileTree.matching { it.include("**/*.kapt_origin") } }
                 task.classfileAptStubs.from(classfiles, origins)
-                task.inputs.files(compilerClasspath)
-                    .withPropertyName("classfileAptCompilerClasspath")
-                    .withNormalizer(ClasspathNormalizer::class.java)
             }
         }
 
@@ -272,5 +259,3 @@ internal class KaptWithoutKotlincConfig : KaptConfig<KaptWithoutKotlincTask> {
         }
     }
 }
-
-private const val CLASSFILE_APT_COMPILER_CONFIGURATION_NAME = "kotlinKaptClassfileAptCompiler"

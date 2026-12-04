@@ -111,13 +111,6 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
     @get:PathSensitive(PathSensitivity.RELATIVE)
     internal abstract val classfileAptStubs: ConfigurableFileCollection
 
-    /**
-     * With `kapt.classfile.apt`: the compiler, whose ASM reads the classfiles. Added to the worker's kapt class loader only when the
-     * processors run over classfiles, so that a run with javac has the switch-off worker.
-     */
-    @get:Internal
-    internal abstract val classfileAptCompilerClasspath: ConfigurableFileCollection
-
     init {
         // Skip annotation processing if no annotation processors were provided.
         onlyIf { task ->
@@ -254,8 +247,7 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
             isolationMode,
             optionsForWorker,
             toolsJarURLSpec,
-            kaptClasspath,
-            if (overClassfiles) classfileAptCompilerClasspath.files.toList() else emptyList(),
+            kaptClasspath
         )
     }
 
@@ -282,8 +274,7 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
         isolationMode: IsolationMode,
         optionsForWorker: KaptOptionsForWorker,
         toolsJarURLSpec: String,
-        kaptClasspath: FileCollection,
-        classfileAptClasspath: List<File>,
+        kaptClasspath: FileCollection
     ) {
         val workQueue = when (isolationMode) {
             IsolationMode.PROCESS -> workerExecutor.processIsolation {
@@ -311,7 +302,7 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
         workQueue.submit(KaptExecutionWorkAction::class.java) {
             it.workerOptions.set(optionsForWorker)
             it.toolsJarURLSpec.set(toolsJarURLSpec)
-            it.kaptClasspath.setFrom(kaptClasspath, classfileAptClasspath)
+            it.kaptClasspath.setFrom(kaptClasspath)
             it.classloadersCacheSize.set(classLoadersCacheSize)
             it.isolateProcessorsFromBuildClasspath.set(isolateProcessorsFromBuildClasspath)
         }
@@ -406,7 +397,7 @@ private class KaptExecution @Inject constructor(
                 }
             }
 
-        // Keyed by the isolation and by annotation processing over classfiles, whose kapt class loader also holds the compiler (for ASM).
+        // Keyed by the isolation and by annotation processing over classfiles, whose kapt class loader also loads KGP's ASM.
         private val cachedKaptClassLoaders = ConcurrentHashMap<Pair<Boolean, Boolean>, ClassLoader>()
 
         private val classLoadersCaches = ConcurrentHashMap<Pair<Boolean, Boolean>, ClassLoadersCache>()
@@ -464,7 +455,14 @@ private class KaptExecution @Inject constructor(
             URLClassLoader(arrayOf(URL(toolsJarURLSpec)), rootClassLoader)
         else rootClassLoader
 
-        return URLClassLoader(kaptClasspath.map { it.toURI().toURL() }.toTypedArray(), classLoaderWithToolsJar)
+        val urls = kaptClasspath.map { it.toURI().toURL() }.toTypedArray()
+        if (!classfileApt) return URLClassLoader(urls, classLoaderWithToolsJar)
+        // The model over classfiles reads them with the ASM embedded in KGP.
+        return object : URLClassLoader(urls, classLoaderWithToolsJar) {
+            override fun findClass(name: String): Class<*> =
+                if (name.startsWith("org.jetbrains.org.objectweb.asm.")) KaptExecution::class.java.classLoader.loadClass(name)
+                else super.findClass(name)
+        }
     }
 
     private fun javacIsAlreadyHere(): Boolean {

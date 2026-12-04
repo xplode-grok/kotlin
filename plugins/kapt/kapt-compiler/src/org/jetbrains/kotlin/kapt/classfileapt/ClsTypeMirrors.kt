@@ -5,7 +5,6 @@
 
 package org.jetbrains.kotlin.kapt.classfileapt
 
-import org.jetbrains.kotlin.resolve.jvm.JvmPrimitiveType
 import javax.lang.model.element.AnnotationMirror
 import javax.lang.model.element.Element
 import javax.lang.model.type.*
@@ -68,10 +67,22 @@ internal class ClsPrimitiveType private constructor(private val kind: TypeKind) 
         fun of(kind: TypeKind): ClsPrimitiveType = byKind.getValue(kind)
 
         fun ofDescriptor(c: Char): TypeMirror = if (c == 'V') ClsNoType.VOID else {
-            val type = JvmPrimitiveType.getByDesc(c.toString()) ?: error("Not a primitive descriptor: $c")
+            val type = ClsPrimitive.entries.firstOrNull { it.desc == c.toString() } ?: error("Not a primitive descriptor: $c")
             of(TypeKind.valueOf(type.name))
         }
     }
+}
+
+/** The compiler's `JvmPrimitiveType`, which the kapt worker lacks. */
+internal enum class ClsPrimitive(val desc: String, val wrapper: String) {
+    BOOLEAN("Z", "java.lang.Boolean"),
+    CHAR("C", "java.lang.Character"),
+    BYTE("B", "java.lang.Byte"),
+    SHORT("S", "java.lang.Short"),
+    INT("I", "java.lang.Integer"),
+    FLOAT("F", "java.lang.Float"),
+    LONG("J", "java.lang.Long"),
+    DOUBLE("D", "java.lang.Double"),
 }
 
 internal class ClsNoType private constructor(private val kind: TypeKind) : ClsTypeMirror(), NoType {

@@ -11,7 +11,6 @@ import org.jetbrains.kotlin.kapt.base.stubs.KotlinPosition
 import org.jetbrains.kotlin.kapt.stubs.MemberData
 import org.jetbrains.kotlin.kapt.stubs.MembersPositionComparator
 import org.jetbrains.kotlin.load.java.JvmAbi
-import org.jetbrains.kotlin.resolve.jvm.JvmPrimitiveType
 import org.jetbrains.org.objectweb.asm.ClassReader
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.Type
@@ -536,7 +535,7 @@ internal class ClsEnv(val options: KaptOptions, jdkHome: File?) : Closeable {
             is FloatArray -> value.map { ClsAnnotationValue(it) }
             is DoubleArray -> value.map { ClsAnnotationValue(it) }
             else -> if (expected == null || !expected.kind.isPrimitive) value
-                else coerceConstant(value, JvmPrimitiveType.valueOf(expected.kind.name).desc) ?: value
+                else coerceConstant(value, ClsPrimitive.valueOf(expected.kind.name).desc) ?: value
         }
     )
 
