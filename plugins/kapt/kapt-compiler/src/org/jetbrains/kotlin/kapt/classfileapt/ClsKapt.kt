@@ -58,9 +58,10 @@ object ClsKapt {
             val cacheManager = options.incrementalCache?.let { JavaClassCacheManager(it, logger) }
             val incremental = cacheManager?.let { ClsIncremental(env, it.javaCache) }
             try {
-                processWithCache(env, logger, processors, cacheManager, incremental).also { if (it) incremental?.deleteUntrustedClasses() }
+                incremental?.recordGeneratedMtimes()
+                processWithCache(env, logger, processors, cacheManager, incremental)
             } finally {
-                incremental?.writeGeneratedStructures()
+                incremental?.restoreGeneratedMtimes()
                 cacheManager?.close()
             }
         }

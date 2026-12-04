@@ -41,9 +41,9 @@ internal class ClsIncremental(private val env: ClsEnv, private val cache: JavaCl
         return generated.addMissing().also { time += System.currentTimeMillis() - start }
     }
 
-    fun deleteUntrustedClasses() = generated.deleteUntrustedClasses()
+    fun recordGeneratedMtimes() = generated.recordMtimes()
 
-    fun writeGeneratedStructures() = generated.write()
+    fun restoreGeneratedMtimes() = generated.restoreMtimes()
 
     private fun internalNameOf(key: File): String? =
         key.absoluteFile.normalize().takeIf { it.extension == "java" && it.startsWith(stubsDir) }

@@ -45,7 +45,10 @@ import java.io.File
 import java.io.Serializable
 import java.net.URL
 import java.net.URLClassLoader
+import java.nio.file.Files
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 
 @CacheableTask
@@ -166,6 +169,16 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
             val reason = if (hasJavaSources) "the module has Java sources" else "correctErrorTypes, or a processor needs javac"
             logger.info("Annotation processing over classfiles: the stub task wrote Java stubs ($reason); running javac")
         }
+        // The generated sources' mtimes and hashes before the wipes below, for the worker to restore the mtimes of those rewritten
+        // unchanged. Written on every run over classfiles, so the worker never reads one from another run.
+        val generatedMtimes = if (overClassfiles && incAptCache.isPresent) {
+            val dir = destinationDir.get().asFile
+            dir.walkTopDown().filter { it.isFile && it.extension == "java" }.joinToString("") { file ->
+                val mtime = Files.getLastModifiedTime(file.toPath()).to(TimeUnit.NANOSECONDS)
+                val hash = MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString("") { "%02x".format(it) }
+                "$mtime $hash ${file.relativeTo(dir).invariantSeparatorsPath}\n"
+            }
+        } else null
         // KAPT's caches over classfiles and over stubs must not be mixed: the local state records the mode, and a change of the mode
         // rebuilds from scratch. Not with the switch off, nor without incremental annotation processing (no local state, every run
         // rebuilds).
@@ -173,6 +186,7 @@ abstract class KaptWithoutKotlincTask @Inject constructor(
         if (classfileAptMarker != null && classfileAptMarker.exists() != overClassfiles) cleanOutputsAndLocalState()
         val incrementalChanges = getIncrementalChanges(inputChanges)
         if (overClassfiles) classfileAptMarker?.apply { parentFile.mkdirs() }?.createNewFile()
+        generatedMtimes?.let { incAptCache.get().asFile.apply { mkdirs() }.resolve("classfile-apt-generated-mtimes").writeText(it) }
         val (changedFiles, classpathChanges) = when (incrementalChanges) {
             is KaptIncrementalChanges.Unknown -> Pair(emptyList<File>(), emptyList<String>())
             // Over classfiles, the changed classfiles and origin files stand for the changed stubs.

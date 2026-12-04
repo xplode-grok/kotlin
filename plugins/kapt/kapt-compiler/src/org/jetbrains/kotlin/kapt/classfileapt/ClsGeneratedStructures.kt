@@ -13,42 +13,34 @@ import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.Type
 import org.jetbrains.org.objectweb.asm.tree.AnnotationNode
 import org.jetbrains.org.objectweb.asm.tree.ClassNode
-import java.io.DataInputStream
-import java.io.DataOutputStream
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 /**
- * The structures of the generated sources in KAPT's cache, which current KAPT records from javac's trees when javac enters them in later
- * rounds; the model does not parse them. Before an incremental run, each generated source gets its structure again: the stored one if
- * its content is the content that structure was read for, else one read from the classes compileJava compiled from it, if every one of
- * them is newer than the source. A structure already in the cache is replaced, as the source may have been rewritten since. [addMissing]
- * returns false if a source gets none: the run is then a full rebuild.
+ * The structures of the generated sources in KAPT's cache, which current KAPT records from javac's trees; the model does not parse them.
+ * Before an incremental run, each generated source gets one from the classes compileJava compiled from it, trusted only if all are newer
+ * than the source; else [addMissing] returns false and the run is a full rebuild. compileJava does not recompile a source KAPT rewrote
+ * unchanged, so [restoreMtimes] gives such a source its old mtime back. Not covered: KAPT's outputs loaded from the build cache while
+ * compileJava stays up to date.
  */
 internal class ClsGeneratedStructures(private val options: KaptOptions, private val cache: JavaClassCache) {
-    /**
-     * Next to KAPT's incremental cache, not in it: the Gradle plugin wipes that directory on every non-incremental run, while the entries,
-     * keyed by content, stay valid; without them, the generated sources such a run rewrites unchanged force full rebuilds until compileJava
-     * recompiles them.
-     */
-    private val storeFile = options.incrementalCache?.let { it.resolveSibling(it.name + "-classfile-apt-generated.bin") }
-
-    /** By generated source: the hash of the content a structure was read for, and the structure. */
-    private val stored: MutableMap<File, Pair<String, SourceFileStructure>> = read()
-
     /** Package directories of compileJava's output: the classes in them by `SourceFile`. */
     private val compiledBySource = HashMap<File, Map<String, List<Pair<File, ClassNode>>>>()
 
-    /** The hash of each generated source when [addMissing] read it, at the start of the run. */
-    private val startHashes = HashMap<File, String>()
+    /** The content hash and mtime of each generated source before the run. */
+    private val before = HashMap<File, Pair<String, FileTime>>()
+
+    /** [before] as the Gradle plugin records it ahead of its own wipes of the generated sources, in the same task execution. */
+    private val pluginRecord = options.incrementalCache?.resolve("classfile-apt-generated-mtimes")
 
     fun addMissing(): Boolean {
         var complete = true
         forEachGenerated { source, internalName ->
-            val hash = hash(source).also { startHashes[source] = it }
-            val structure = stored[source]?.takeIf { it.first == hash }?.second
-                // A class that cannot be read counts as untrusted: a full rebuild.
-                ?: runCatching { readCompiled(source, internalName) }.getOrNull()?.also { stored[source] = hash to it }
+            // A class that cannot be read counts as untrusted: a full rebuild.
+            val structure = runCatching { readCompiled(source, internalName) }.getOrNull()
             if (structure != null) cache.addSourceStructure(structure) else complete = false
         }
         // The cache maps types to the sources that mention them when it is read; the structures added here count in this run.
@@ -56,20 +48,26 @@ internal class ClsGeneratedStructures(private val options: KaptOptions, private 
         return complete
     }
 
-    /**
-     * After a successful run, deletes from compileJava's output the classes of each generated source that has no stored structure for its
-     * content, unless the run changed its content (compileJava then recompiles it anyway). Such classes were compiled before kapt
-     * rewrote the source unchanged, which compileJava does not recompile, so they could never be trusted and every run would be a full
-     * rebuild. Deleted, they are compiled again in this build.
-     */
-    fun deleteUntrustedClasses() {
-        forEachGenerated { source, internalName ->
-            val hash = hash(source)
-            if (stored[source]?.first == hash || startHashes[source].let { it != null && it != hash }) return@forEachGenerated
-            val root = options.compiledSources.firstOrNull { File(it, "$internalName.class").isFile } ?: return@forEachGenerated
-            val packageDir = File(root, internalName.substringBeforeLast('/', ""))
-            val classes = runCatching { compiledBySource.getOrPut(packageDir) { classesBySource(packageDir) }[source.name] }.getOrNull()
-            classes?.filter { [file, _] -> file.lastModified() <= source.lastModified() }?.forEach { [file, _] -> file.delete() }
+    /** Call before anything deletes or rewrites the generated sources. */
+    fun recordMtimes() {
+        val record = pluginRecord?.takeIf { it.isFile }
+        if (record != null) {
+            for (line in record.readLines()) {
+                val [nanos, hash, path] = line.split(' ', limit = 3)
+                before[File(options.sourcesOutputDir, path)] = hash to FileTime.from(nanos.toLong(), TimeUnit.NANOSECONDS)
+            }
+        } else {
+            forEachGenerated { source, _ -> before[source] = hash(source) to Files.getLastModifiedTime(source.toPath()) }
+        }
+    }
+
+    /** Gives each generated source rewritten with unchanged content its recorded mtime back. */
+    fun restoreMtimes() {
+        pluginRecord?.delete()
+        for ([source, entry] in before) {
+            val [hash, mtime] = entry
+            val path = source.toPath()
+            if (source.isFile && Files.getLastModifiedTime(path) != mtime && hash(source) == hash) Files.setLastModifiedTime(path, mtime)
         }
     }
 
@@ -107,71 +105,6 @@ internal class ClsGeneratedStructures(private val options: KaptOptions, private 
 
     private fun hash(file: File): String =
         MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString("") { "%02x".format(it) }
-
-    fun write() {
-        val file = storeFile ?: return
-        file.parentFile.mkdirs()
-        DataOutputStream(file.outputStream().buffered()).use { out ->
-            val entries = stored.filterKeys { it.isFile }
-            out.writeInt(VERSION)
-            out.writeInt(entries.size)
-            for ([source, entry] in entries) {
-                val [hash, structure] = entry
-                out.writeUTF(source.path)
-                out.writeUTF(hash)
-                out.writeStrings(structure.declaredTypes)
-                out.writeStrings(structure.getMentionedTypes())
-                out.writeStrings(structure.getPrivateTypes())
-                out.writeInt(structure.getMentionedConstants().size)
-                for ([owner, names] in structure.getMentionedConstants()) {
-                    out.writeUTF(owner)
-                    out.writeStrings(names)
-                }
-            }
-        }
-    }
-
-    /** An unreadable file counts as empty: every generated source then needs its compiled classes. */
-    private fun read(): MutableMap<File, Pair<String, SourceFileStructure>> {
-        val result = HashMap<File, Pair<String, SourceFileStructure>>()
-        val file = storeFile?.takeIf { it.isFile } ?: return result
-        try {
-            readTo(file, result)
-        } catch (_: Exception) {
-            result.clear()
-        }
-        return result
-    }
-
-    private fun readTo(file: File, result: MutableMap<File, Pair<String, SourceFileStructure>>) {
-        DataInputStream(file.inputStream().buffered()).use { input ->
-            if (input.readInt() != VERSION) return
-            repeat(input.readInt()) {
-                val source = File(input.readUTF())
-                val hash = input.readUTF()
-                val structure = SourceFileStructure(source.toURI())
-                input.readStrings().forEach(structure::addDeclaredType)
-                input.readStrings().forEach(structure::addMentionedType)
-                input.readStrings().forEach(structure::addPrivateType)
-                repeat(input.readInt()) {
-                    val owner = input.readUTF()
-                    input.readStrings().forEach { structure.addMentionedConstant(owner, it) }
-                }
-                result[source] = hash to structure
-            }
-        }
-    }
-
-    private fun DataOutputStream.writeStrings(strings: Collection<String>) {
-        writeInt(strings.size)
-        strings.forEach(::writeUTF)
-    }
-
-    private fun DataInputStream.readStrings(): List<String> = List(readInt()) { readUTF() }
-
-    private companion object {
-        const val VERSION = 1
-    }
 }
 
 /**
